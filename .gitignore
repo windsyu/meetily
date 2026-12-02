@@ -2,6 +2,10 @@
 
 /experiments
 
+# Local planning and verification
+/tasks/
+/spec/
+
 # dependencies
 /node_modules
 **/models
