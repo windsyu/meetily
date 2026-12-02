@@ -20,8 +20,11 @@ pub struct TranscriptSegment {
     pub audio_end_time: f64,   // Seconds from recording start
     pub duration: f64,          // Segment duration in seconds
     pub display_time: String,   // Formatted time for display like "[02:15]"
-    pub confidence: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<f32>,
     pub sequence_id: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timing_source: Option<super::transcription::provider::TimingSource>,
 }
 
 /// Meeting metadata structure
@@ -151,8 +154,9 @@ impl RecordingSaver {
             audio_end_time: 0.0,
             duration: 0.0,
             display_time: "[00:00]".to_string(),
-            confidence: 1.0,
+            confidence: Some(1.0),
             sequence_id: 0,
+            timing_source: None,
         };
         self.add_transcript_segment(segment);
     }
@@ -527,8 +531,9 @@ mod tests {
                 audio_end_time: 5.5,
                 duration: 1.5,
                 display_time: "14:30:05".into(),
-                confidence: 0.85,
+                confidence: Some(0.85),
                 sequence_id: 7,
+                timing_source: None,
             })
             .await;
 

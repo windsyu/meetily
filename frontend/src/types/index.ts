@@ -9,6 +9,8 @@ export interface Transcript {
   text: string;
   timestamp: string; // Wall-clock time (e.g., "14:30:05")
   sequence_id?: number;
+  draft_id?: string;
+  timing_source?: 'provider_segment' | 'input_chunk';
   chunk_start_time?: number; // Legacy field
   is_partial?: boolean;
   confidence?: number;
@@ -23,14 +25,27 @@ export interface TranscriptUpdate {
   timestamp: string; // Wall-clock time for reference
   source: string;
   sequence_id: number;
+  recording_id?: string;
+  draft_id?: string;
+  timing_source?: Transcript['timing_source'];
   chunk_start_time: number; // Legacy field
   is_partial: boolean;
-  confidence: number;
+  confidence?: number;
   // NEW: Recording-relative timestamps for playback sync
   audio_start_time: number; // Seconds from recording start
   audio_end_time: number;   // Seconds from recording start
   duration: number;          // Segment duration in seconds
 }
+
+export interface TranscriptDraft {
+  id: string;
+  text: string;
+}
+
+export type TranscriptDraftUpdate = { recording_id: string } & (
+  { status: 'updated'; draft_id: string; text: string }
+  | { status: 'clear' }
+);
 
 export interface Block {
   id: string;
@@ -141,4 +156,6 @@ export interface TranscriptSegmentData {
   endTime?: number; // audio_end_time in seconds
   text: string;
   confidence?: number;
+  isDraft?: boolean;
+  preserveText?: boolean;
 }

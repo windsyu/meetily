@@ -1,10 +1,11 @@
 "use client";
 
 import { Transcript, TranscriptSegmentData } from '@/types';
-import { TranscriptView } from '@/components/TranscriptView';
+import { convertFileSrc, invoke } from '@tauri-apps/api/core';
 import { VirtualizedTranscriptView } from '@/components/VirtualizedTranscriptView';
 import { TranscriptButtonGroup } from './TranscriptButtonGroup';
-import { useMemo } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { toast } from 'sonner';
 
 interface TranscriptPanelProps {
   transcripts: Transcript[];
@@ -49,6 +50,30 @@ export function TranscriptPanel({
   meetingFolderPath,
   onRefetchTranscripts,
 }: TranscriptPanelProps) {
+  const audioRef = useRef<HTMLAudioElement>(null);
+  const [audio, setAudio] = useState<{ meetingId: string; src: string } | null>(null);
+  const audioSrc = meetingFolderPath && audio?.meetingId === meetingId ? audio?.src : undefined;
+
+  useEffect(() => {
+    if (!meetingId || !meetingFolderPath) return;
+    let disposed = false;
+    invoke<string | null>('api_get_meeting_recording', { meetingId }).then(path => {
+      if (!disposed) setAudio(path ? { meetingId, src: convertFileSrc(path) } : null);
+    }).catch(() => {
+      if (!disposed) setAudio(null);
+    });
+    return () => { disposed = true; };
+  }, [meetingId, meetingFolderPath]);
+
+  const seekRecording = useCallback((timestamp: number) => {
+    const player = audioRef.current;
+    if (!player) return;
+    player.currentTime = Math.max(0, Number.isFinite(player.duration) ? Math.min(player.duration, timestamp) : timestamp);
+    void player.play().catch(error => {
+      if (error.name !== 'AbortError') toast.error('无法播放这段录音');
+    });
+  }, []);
+
   // Convert transcripts to segments if pagination is not used but we want virtualization
   const convertedSegments = useMemo(() => {
     if (usePagination && segments) {
@@ -61,6 +86,7 @@ export function TranscriptPanel({
       endTime: t.audio_end_time,
       text: t.text,
       confidence: t.confidence,
+      preserveText: true,
     }));
   }, [transcripts, usePagination, segments]);
 
@@ -78,6 +104,12 @@ export function TranscriptPanel({
         />
       </div>
 
+      {audioSrc && (
+        <div className="px-4 pt-2">
+          <audio key={audioSrc} ref={audioRef} src={audioSrc} controls preload="metadata" className="w-full" />
+        </div>
+      )}
+
       {/* Transcript content - use virtualized view for better performance */}
       <div className="flex-1 overflow-hidden pb-4">
         <VirtualizedTranscriptView
@@ -94,6 +126,7 @@ export function TranscriptPanel({
           totalCount={totalCount}
           loadedCount={loadedCount}
           onLoadMore={onLoadMore}
+          onSeek={audioSrc ? seekRecording : undefined}
         />
       </div>
 

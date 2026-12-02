@@ -16,6 +16,7 @@ import { toast } from 'sonner';
 import { useRecordingState } from '@/contexts/RecordingStateContext';
 import { useImportDialog } from '@/contexts/ImportDialogContext';
 import { useConfig } from '@/contexts/ConfigContext';
+import { configService } from '@/services/configService';
 
 import {
   Dialog,
@@ -151,9 +152,9 @@ const Sidebar: React.FC = () => {
       }
 
       try {
-        const data = await invoke('api_get_transcript_config') as any;
+        const data = await configService.getTranscriptConfig();
         if (data && data.provider !== null) {
-          setTranscriptModelConfig({ provider: data.provider, model: data.model });
+          setTranscriptModelConfig(data);
         }
       } catch (error) {
         console.error('Failed to fetch transcript settings:', error);
@@ -217,12 +218,14 @@ const Sidebar: React.FC = () => {
       const payload = {
         provider: configToSave.provider,
         model: configToSave.model,
-        apiKey: configToSave.apiKey ?? null
+        apiKey: configToSave.apiKey ?? null,
+        workspaceId: configToSave.workspaceId,
       };
       await invoke('api_save_transcript_config', {
         provider: payload.provider,
         model: payload.model,
         apiKey: payload.apiKey,
+        workspaceId: payload.workspaceId,
       });
 
 

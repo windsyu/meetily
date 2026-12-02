@@ -10,7 +10,7 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use super::devices::AudioDevice;
 
 use super::recording_state::{RecordingState, AudioChunk};
-use super::pipeline::AudioPipelineManager;
+use super::pipeline::{AudioPipelineManager, TranscriptionReceiver, TranscriptionSender};
 use super::stream::AudioStreamManager;
 use super::recording_saver::{RecordingSaver, RecordingTranscripts};
 use super::device_monitor::{AudioDeviceMonitor, DeviceEvent};
@@ -225,16 +225,17 @@ impl RecordingManager {
     /// * `microphone_device` - Optional microphone device to use
     /// * `system_device` - Optional system audio device to use
     /// * `auto_save` - Whether to save audio checkpoints (true) or just transcripts/metadata (false)
-    pub(crate) async fn start_recording(
+    pub(super) async fn start_recording(
         &mut self,
         microphone_device: Option<Arc<AudioDevice>>,
         system_device: Option<Arc<AudioDevice>>,
         auto_save: bool,
-    ) -> std::result::Result<mpsc::UnboundedReceiver<AudioChunk>, RecordingStartError> {
+        streaming_transcription: bool,
+    ) -> std::result::Result<TranscriptionReceiver, RecordingStartError> {
         info!("Starting recording manager (auto_save: {})", auto_save);
 
         // Set up transcription channel
-        let (transcription_sender, transcription_receiver) = mpsc::unbounded_channel::<AudioChunk>();
+        let (transcription_sender, transcription_receiver) = TranscriptionSender::channel(streaming_transcription);
         let (recording_sender, recording_receiver) = mpsc::unbounded_channel::<AudioChunk>();
 
         // Start recording state first

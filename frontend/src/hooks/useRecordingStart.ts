@@ -52,7 +52,7 @@ export function useRecordingStart(
   // before any state update lands, so an async/state guard can't stop it.
   const isStartingRef = useRef(false);
 
-  const { clearTranscripts, setMeetingTitle } = useTranscripts();
+  const { setMeetingTitle } = useTranscripts();
   const { setIsMeetingActive } = useSidebar();
   const { selectedDevices } = useConfig();
   const { setStatus } = useRecordingState();
@@ -160,7 +160,6 @@ export function useRecordingStart(
       // Note: RECORDING status will be set by RecordingStateContext event listener
       console.log('Setting isRecordingState to true');
       setIsRecording(true); // This will also update the sidebar via the useEffect
-      clearTranscripts(); // Clear previous transcripts when starting new recording
       setIsMeetingActive(true);
       Analytics.trackButtonClick('start_recording', 'home_page');
 
@@ -197,7 +196,7 @@ export function useRecordingStart(
     } finally {
       isStartingRef.current = false;
     }
-  }, [generateMeetingTitle, setMeetingTitle, setIsRecording, clearTranscripts, setIsMeetingActive, checkModelReady, checkIfModelDownloading, selectedDevices, showModal, setStatus]);
+  }, [generateMeetingTitle, setMeetingTitle, setIsRecording, setIsMeetingActive, checkModelReady, checkIfModelDownloading, selectedDevices, showModal, setStatus]);
 
   // Check for autoStartRecording flag and start recording automatically
   useEffect(() => {
@@ -252,7 +251,6 @@ export function useRecordingStart(
             // Note: RECORDING status will be set by RecordingStateContext event listener
             setMeetingTitle(generatedMeetingTitle);
             setIsRecording(true);
-            clearTranscripts();
             setIsMeetingActive(true);
             Analytics.trackButtonClick('start_recording', 'sidebar_auto');
 
@@ -289,7 +287,6 @@ export function useRecordingStart(
     generateMeetingTitle,
     setMeetingTitle,
     setIsRecording,
-    clearTranscripts,
     setIsMeetingActive,
     checkModelReady,
     checkIfModelDownloading,
@@ -350,7 +347,6 @@ export function useRecordingStart(
         // Note: RECORDING status will be set by RecordingStateContext event listener
         setMeetingTitle(generatedMeetingTitle);
         setIsRecording(true);
-        clearTranscripts();
         setIsMeetingActive(true);
         Analytics.trackButtonClick('start_recording', 'sidebar_direct');
 
@@ -389,7 +385,6 @@ export function useRecordingStart(
     generateMeetingTitle,
     setMeetingTitle,
     setIsRecording,
-    clearTranscripts,
     setIsMeetingActive,
     checkModelReady,
     checkIfModelDownloading,

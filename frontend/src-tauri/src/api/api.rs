@@ -2,7 +2,7 @@ use log::{debug as log_debug, error as log_error, info as log_info, warn as log_
 use crate::utils::url_origin_for_log;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use tauri::{AppHandle, Runtime};
+use tauri::{AppHandle, Manager, Runtime};
 use tauri_plugin_store::StoreExt;
 
 use crate::{
@@ -103,12 +103,16 @@ pub struct GetApiKeyRequest {
     pub provider: String,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 pub struct TranscriptConfig {
     pub provider: String,
     pub model: String,
     #[serde(rename = "apiKey")]
     pub api_key: Option<String>,
+    #[serde(rename = "workspaceId", skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
+    #[serde(rename = "hasApiKey", skip_serializing_if = "Option::is_none")]
+    pub has_api_key: Option<bool>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -637,7 +641,9 @@ pub async fn api_get_transcript_config<R: Runtime>(
     let config = transcription::load_transcript_config(state.db_manager.pool())
         .await
         .map_err(|_| "Could not read Transcription settings".to_string())?;
-    Ok(Some(config.unwrap_or_else(transcription::default_transcript_config)))
+    Ok(Some(transcription::public_transcript_config(
+        config.unwrap_or_else(transcription::default_transcript_config),
+    )))
 }
 
 #[tauri::command]
@@ -647,6 +653,7 @@ pub async fn api_save_transcript_config<R: Runtime>(
     provider: String,
     model: String,
     api_key: Option<String>,
+    workspace_id: Option<String>,
     _auth_token: Option<String>,
 ) -> Result<serde_json::Value, String> {
     transcription::store_transcript_config(
@@ -654,6 +661,7 @@ pub async fn api_save_transcript_config<R: Runtime>(
         &provider,
         &model,
         api_key.as_deref(),
+        workspace_id.as_deref(),
     )
     .await?;
     Ok(
@@ -669,6 +677,9 @@ pub async fn api_get_transcript_api_key<R: Runtime>(
     _auth_token: Option<String>,
 ) -> Result<String, String> {
     if let Some(registration) = transcription::registered_provider(&provider) {
+        if registration.workspace_required {
+            return Ok(String::new());
+        }
         if registration.credential_column().is_some() {
             let setting = SettingsRepository::get_transcript_config(state.db_manager.pool())
                 .await
@@ -1041,6 +1052,31 @@ pub async fn open_meeting_folder<R: Runtime>(
             Err("Meeting not found".to_string())
         }
     }
+}
+
+#[tauri::command]
+pub async fn api_get_meeting_recording<R: Runtime>(
+    app: AppHandle<R>,
+    state: tauri::State<'_, AppState>,
+    meeting_id: String,
+) -> Result<Option<String>, String> {
+    let folder: Option<String> = sqlx::query_scalar("SELECT folder_path FROM meetings WHERE id = ?")
+        .bind(meeting_id)
+        .fetch_optional(state.db_manager.pool())
+        .await
+        .map_err(|_| "无法读取会议录音位置".to_string())?
+        .flatten();
+    let Some(folder) = folder else { return Ok(None); };
+    let path = std::path::Path::new(&folder).join("audio.mp4");
+    match tokio::fs::symlink_metadata(&path).await {
+        Ok(metadata) if metadata.is_file() => {}
+        Ok(_) => return Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err("无法访问会议录音".into()),
+    }
+    let path = tokio::fs::canonicalize(path).await.map_err(|_| "无法访问会议录音".to_string())?;
+    app.asset_protocol_scope().allow_file(&path).map_err(|_| "无法打开会议录音".to_string())?;
+    Ok(Some(path.to_string_lossy().into_owned()))
 }
 
 // Simple test command to check backend connectivity

@@ -1,3 +1,6 @@
+use super::dashscope_provider::{
+    workspace_endpoint, DashscopeProvider, DASHSCOPE_MODEL, DASHSCOPE_PROVIDER,
+};
 use super::groq_provider::{GroqProvider, GROQ_PROVIDER};
 use super::parakeet_provider::ParakeetProvider;
 use super::provider::{TranscriptionError, TranscriptionProvider};
@@ -16,8 +19,35 @@ use tauri::{AppHandle, Manager, Runtime};
 const WHISPER_PROVIDER: &str = "localWhisper";
 const PARAKEET_PROVIDER: &str = "parakeet";
 
-type Adapter = Arc<dyn TranscriptionProvider>;
-type Preparation = Pin<Box<dyn Future<Output = Result<Adapter, TranscriptionError>> + Send>>;
+pub(crate) enum PreparedAdapter {
+    Segmented(Arc<dyn TranscriptionProvider>),
+    Streaming(DashscopeProvider),
+}
+
+impl PreparedAdapter {
+    pub(crate) fn provider_name(&self) -> &'static str {
+        match self {
+            Self::Segmented(adapter) => adapter.provider_name(),
+            Self::Streaming(_) => DASHSCOPE_PROVIDER,
+        }
+    }
+
+    pub(crate) async fn get_current_model(&self) -> Option<String> {
+        match self {
+            Self::Segmented(adapter) => adapter.get_current_model().await,
+            Self::Streaming(_) => Some(DASHSCOPE_MODEL.into()),
+        }
+    }
+
+    pub(crate) async fn unload_model(&self) {
+        if let Self::Segmented(adapter) = self {
+            adapter.unload_model().await;
+        }
+    }
+}
+
+type Preparation =
+    Pin<Box<dyn Future<Output = Result<PreparedAdapter, TranscriptionError>> + Send>>;
 
 struct CredentialColumn {
     name: &'static str,
@@ -27,7 +57,8 @@ struct CredentialColumn {
 pub(crate) struct ProviderRegistration {
     id: &'static str,
     credential: Option<CredentialColumn>,
-    prepare: fn(Option<String>, Option<String>) -> Preparation,
+    pub(crate) workspace_required: bool,
+    prepare: fn(Option<String>, Option<String>, Option<String>) -> Preparation,
 }
 
 impl ProviderRegistration {
@@ -63,11 +94,13 @@ static REGISTERED_PROVIDERS: &[ProviderRegistration] = &[
     ProviderRegistration {
         id: WHISPER_PROVIDER,
         credential: None,
+        workspace_required: false,
         prepare: prepare_whisper,
     },
     ProviderRegistration {
         id: PARAKEET_PROVIDER,
         credential: None,
+        workspace_required: false,
         prepare: prepare_parakeet,
     },
     ProviderRegistration {
@@ -76,7 +109,17 @@ static REGISTERED_PROVIDERS: &[ProviderRegistration] = &[
             name: "groqApiKey",
             read: |setting| setting.groq_api_key.as_deref(),
         }),
+        workspace_required: false,
         prepare: prepare_groq,
+    },
+    ProviderRegistration {
+        id: DASHSCOPE_PROVIDER,
+        credential: Some(CredentialColumn {
+            name: "dashscopeApiKey",
+            read: |setting| setting.dashscope_api_key.as_deref(),
+        }),
+        workspace_required: true,
+        prepare: prepare_dashscope,
     },
     #[cfg(test)]
     tests::FIXTURE_PROVIDER,
@@ -93,6 +136,8 @@ pub(crate) fn default_transcript_config() -> TranscriptConfig {
         provider: PARAKEET_PROVIDER.to_string(),
         model: crate::config::DEFAULT_PARAKEET_MODEL.to_string(),
         api_key: None,
+        workspace_id: None,
+        has_api_key: None,
     }
 }
 
@@ -101,15 +146,32 @@ pub(crate) async fn load_transcript_config(
 ) -> Result<Option<TranscriptConfig>, sqlx::Error> {
     let setting = SettingsRepository::get_transcript_config(pool).await?;
     Ok(setting.map(|setting| {
-        let api_key = registered_provider(&setting.provider)
+        let registration = registered_provider(&setting.provider);
+        let api_key = registration
             .and_then(|provider| provider.read_key(&setting))
             .map(str::to_owned);
         TranscriptConfig {
             provider: setting.provider,
             model: setting.model,
             api_key,
+            workspace_id: registration
+                .filter(|provider| provider.workspace_required)
+                .and(setting.dashscope_workspace_id),
+            has_api_key: None,
         }
     }))
+}
+
+pub(crate) fn public_transcript_config(mut config: TranscriptConfig) -> TranscriptConfig {
+    if registered_provider(&config.provider).is_some_and(|provider| provider.workspace_required) {
+        config.has_api_key = Some(
+            config
+                .api_key
+                .take()
+                .is_some_and(|key| !key.trim().is_empty()),
+        );
+    }
+    config
 }
 
 pub(crate) async fn store_transcript_config(
@@ -117,11 +179,26 @@ pub(crate) async fn store_transcript_config(
     provider: &str,
     model: &str,
     api_key: Option<&str>,
+    workspace_id: Option<&str>,
 ) -> Result<(), String> {
     let provider = provider.trim();
     let model = model.trim();
     let registration = require_registered_provider(provider).map_err(|error| error.to_string())?;
     let api_key = api_key.map(str::trim).filter(|key| !key.is_empty());
+    if registration.workspace_required {
+        let workspace_id = workspace_id.unwrap_or_default().trim();
+        validate_dashscope(model, workspace_id).map_err(|error| error.to_string())?;
+        if let Some(api_key) = api_key {
+            DashscopeProvider::new(workspace_id, api_key).map_err(|error| error.to_string())?;
+        }
+        return match SettingsRepository::save_dashscope_config(pool, model, workspace_id, api_key)
+            .await
+        {
+            Ok(true) => Ok(()),
+            Ok(false) => Err("请为此百炼 Workspace 填写 API Key".into()),
+            Err(_) => Err("无法保存百炼转录设置".into()),
+        };
+    }
     let credential_column = registration.credential_column();
     let stored_setting = if credential_column.is_some() && api_key.is_none() {
         SettingsRepository::get_transcript_config(pool)
@@ -148,7 +225,9 @@ pub(crate) async fn store_transcript_config(
     .map_err(|_| "Could not save Transcription settings".to_string())
 }
 
-pub async fn prepare_transcription<R: Runtime>(app: &AppHandle<R>) -> Result<Adapter, String> {
+pub(crate) async fn prepare_transcription<R: Runtime>(
+    app: &AppHandle<R>,
+) -> Result<PreparedAdapter, String> {
     let state = app
         .try_state::<AppState>()
         .ok_or_else(|| "Transcription settings are not ready".to_string())?;
@@ -160,16 +239,25 @@ pub async fn prepare_transcription<R: Runtime>(app: &AppHandle<R>) -> Result<Ada
         .map_err(|error| error.to_string())
 }
 
-async fn prepare_adapter(config: Option<TranscriptConfig>) -> Result<Adapter, TranscriptionError> {
-    let (provider, model, api_key) = match config {
-        Some(config) => (config.provider, Some(config.model), config.api_key),
-        None => (PARAKEET_PROVIDER.to_string(), None, None),
+async fn prepare_adapter(
+    config: Option<TranscriptConfig>,
+) -> Result<PreparedAdapter, TranscriptionError> {
+    let (provider, model, api_key, workspace_id) = match config {
+        Some(config) => (
+            config.provider,
+            Some(config.model),
+            config.api_key,
+            config.workspace_id,
+        ),
+        None => (PARAKEET_PROVIDER.to_string(), None, None, None),
     };
     let registration = require_registered_provider(&provider)?;
     if let Some(model) = &model {
-        registration.validate(model, api_key.as_deref())?;
+        if !registration.workspace_required {
+            registration.validate(model, api_key.as_deref())?;
+        }
     }
-    (registration.prepare)(model, api_key).await
+    (registration.prepare)(model, api_key, workspace_id).await
 }
 
 fn require_registered_provider(
@@ -180,7 +268,11 @@ fn require_registered_provider(
     })
 }
 
-fn prepare_whisper(model: Option<String>, _api_key: Option<String>) -> Preparation {
+fn prepare_whisper(
+    model: Option<String>,
+    _api_key: Option<String>,
+    _workspace_id: Option<String>,
+) -> Preparation {
     Box::pin(async move {
         use whisper_engine::commands::{whisper_init, WHISPER_ENGINE};
 
@@ -205,11 +297,17 @@ fn prepare_whisper(model: Option<String>, _api_key: Option<String>) -> Preparati
                 .await
                 .map_err(|error| TranscriptionError::EngineFailed(error.to_string()))?;
         }
-        Ok(Arc::new(WhisperProvider::new(engine, model)) as Adapter)
+        Ok(PreparedAdapter::Segmented(Arc::new(WhisperProvider::new(
+            engine, model,
+        ))))
     })
 }
 
-fn prepare_parakeet(model: Option<String>, _api_key: Option<String>) -> Preparation {
+fn prepare_parakeet(
+    model: Option<String>,
+    _api_key: Option<String>,
+    _workspace_id: Option<String>,
+) -> Preparation {
     Box::pin(async move {
         use parakeet_engine::commands::{
             load_available_parakeet_model, parakeet_init, PARAKEET_ENGINE,
@@ -240,16 +338,47 @@ fn prepare_parakeet(model: Option<String>, _api_key: Option<String>) -> Preparat
                 .await
                 .map_err(TranscriptionError::EngineFailed)?
         };
-        Ok(Arc::new(ParakeetProvider::new(engine, model)) as Adapter)
+        Ok(PreparedAdapter::Segmented(Arc::new(ParakeetProvider::new(
+            engine, model,
+        ))))
     })
 }
 
-fn prepare_groq(model: Option<String>, api_key: Option<String>) -> Preparation {
+fn prepare_groq(
+    model: Option<String>,
+    api_key: Option<String>,
+    _workspace_id: Option<String>,
+) -> Preparation {
     Box::pin(async move {
-        Ok(Arc::new(GroqProvider::new(
+        Ok(PreparedAdapter::Segmented(Arc::new(GroqProvider::new(
             model.unwrap_or_default(),
             api_key.as_deref().unwrap_or_default(),
-        )?) as Adapter)
+        )?)))
+    })
+}
+
+fn validate_dashscope(model: &str, workspace_id: &str) -> Result<(), TranscriptionError> {
+    if model != DASHSCOPE_MODEL {
+        return Err(TranscriptionError::Configuration(
+            "请选择百炼流式转录模型".into(),
+        ));
+    }
+    workspace_endpoint(workspace_id)?;
+    Ok(())
+}
+
+fn prepare_dashscope(
+    model: Option<String>,
+    api_key: Option<String>,
+    workspace_id: Option<String>,
+) -> Preparation {
+    Box::pin(async move {
+        let workspace_id = workspace_id.as_deref().unwrap_or_default();
+        validate_dashscope(model.as_deref().unwrap_or_default(), workspace_id)?;
+        Ok(PreparedAdapter::Streaming(DashscopeProvider::new(
+            workspace_id,
+            api_key.as_deref().unwrap_or_default(),
+        )?))
     })
 }
 
@@ -292,12 +421,17 @@ mod tests {
     pub(super) const FIXTURE_PROVIDER: ProviderRegistration = ProviderRegistration {
         id: "fixture-asr",
         credential: None,
-        prepare: |model, _api_key| {
-            Box::pin(async move { Ok(Arc::new(FixtureAdapter(model.unwrap())) as Adapter) })
+        workspace_required: false,
+        prepare: |model, _api_key, _workspace_id| {
+            Box::pin(async move {
+                Ok(PreparedAdapter::Segmented(Arc::new(FixtureAdapter(
+                    model.unwrap(),
+                ))))
+            })
         },
     };
 
-    async fn settings_pool() -> SqlitePool {
+    async fn legacy_settings_pool() -> SqlitePool {
         let pool = sqlx::sqlite::SqlitePoolOptions::new()
             .max_connections(1)
             .connect("sqlite::memory:")
@@ -312,16 +446,35 @@ mod tests {
         pool
     }
 
+    async fn add_bailian_columns(pool: &SqlitePool) {
+        sqlx::raw_sql(include_str!(
+            "../../../migrations/20261202000000_add_dashscope_transcription.sql"
+        ))
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    async fn settings_pool() -> SqlitePool {
+        let pool = legacy_settings_pool().await;
+        add_bailian_columns(&pool).await;
+        pool
+    }
+
     #[tokio::test]
     async fn prepares_registered_adapter_via_the_same_entry_point() {
         let pool = settings_pool().await;
         assert!(load_transcript_config(&pool).await.unwrap().is_none());
-        store_transcript_config(&pool, "fixture-asr", "test-model", None)
+        store_transcript_config(&pool, "fixture-asr", "test-model", None, None)
             .await
             .unwrap();
-        let adapter = prepare_adapter(load_transcript_config(&pool).await.unwrap())
-            .await
-            .unwrap();
+        let PreparedAdapter::Segmented(adapter) =
+            prepare_adapter(load_transcript_config(&pool).await.unwrap())
+                .await
+                .unwrap()
+        else {
+            panic!("expected a segmented adapter");
+        };
         let result = adapter.transcribe(vec![0.0; 16_000], None).await.unwrap();
         assert_eq!(result.provider, "fixture-asr");
         assert_eq!(result.model, "test-model");
@@ -336,13 +489,14 @@ mod tests {
             GROQ_PROVIDER,
             "whisper-large-v3",
             Some("fixture-key"),
+            None,
         )
         .await
         .unwrap();
         let first = prepare_adapter(load_transcript_config(&pool).await.unwrap())
             .await
             .unwrap();
-        store_transcript_config(&pool, GROQ_PROVIDER, "changed-model", None)
+        store_transcript_config(&pool, GROQ_PROVIDER, "changed-model", None, None)
             .await
             .unwrap();
         let next_config = load_transcript_config(&pool).await.unwrap().unwrap();
@@ -365,6 +519,8 @@ mod tests {
                 provider: provider.into(),
                 model: "fixture-model".into(),
                 api_key: None,
+                workspace_id: None,
+                has_api_key: None,
             }))
             .await;
             assert!(matches!(result, Err(TranscriptionError::Configuration(_))));
@@ -375,9 +531,15 @@ mod tests {
     #[tokio::test]
     async fn rejected_credential_update_keeps_the_previous_model_and_key() {
         let pool = settings_pool().await;
-        store_transcript_config(&pool, GROQ_PROVIDER, "previous-model", Some("fixture-key"))
-            .await
-            .unwrap();
+        store_transcript_config(
+            &pool,
+            GROQ_PROVIDER,
+            "previous-model",
+            Some("fixture-key"),
+            None,
+        )
+        .await
+        .unwrap();
         sqlx::query(
             "CREATE TRIGGER reject_fixture_key BEFORE UPDATE OF groqApiKey ON transcript_settings \
              WHEN NEW.groqApiKey = 'reject-key' BEGIN SELECT RAISE(ABORT, 'invalid key'); END",
@@ -386,13 +548,91 @@ mod tests {
         .await
         .unwrap();
 
-        assert!(
-            store_transcript_config(&pool, GROQ_PROVIDER, "changed-model", Some("reject-key"))
-                .await
-                .is_err()
-        );
+        assert!(store_transcript_config(
+            &pool,
+            GROQ_PROVIDER,
+            "changed-model",
+            Some("reject-key"),
+            None
+        )
+        .await
+        .is_err());
         let config = load_transcript_config(&pool).await.unwrap().unwrap();
         assert_eq!(config.model, "previous-model");
         assert_eq!(config.api_key.as_deref(), Some("fixture-key"));
+    }
+
+    #[tokio::test]
+    async fn bailian_credentials_are_isolated_and_workspace_changes_are_atomic() {
+        let pool = legacy_settings_pool().await;
+        sqlx::query("INSERT INTO transcript_settings (id, provider, model, groqApiKey) VALUES ('1', 'groq', 'whisper-large-v3', 'groq-fixture')")
+            .execute(&pool).await.unwrap();
+        add_bailian_columns(&pool).await;
+        let migrated = load_transcript_config(&pool).await.unwrap().unwrap();
+        assert_eq!(migrated.provider, GROQ_PROVIDER);
+        assert_eq!(migrated.model, "whisper-large-v3");
+        assert_eq!(migrated.api_key.as_deref(), Some("groq-fixture"));
+        store_transcript_config(
+            &pool,
+            DASHSCOPE_PROVIDER,
+            DASHSCOPE_MODEL,
+            Some("fixture-key"),
+            Some("llm-first"),
+        )
+        .await
+        .unwrap();
+        store_transcript_config(
+            &pool,
+            DASHSCOPE_PROVIDER,
+            DASHSCOPE_MODEL,
+            None,
+            Some("llm-first"),
+        )
+        .await
+        .unwrap();
+        assert!(store_transcript_config(
+            &pool,
+            DASHSCOPE_PROVIDER,
+            DASHSCOPE_MODEL,
+            None,
+            Some("llm-second")
+        )
+        .await
+        .is_err());
+        let config = load_transcript_config(&pool).await.unwrap().unwrap();
+        assert_eq!(config.workspace_id.as_deref(), Some("llm-first"));
+        assert_eq!(config.api_key.as_deref(), Some("fixture-key"));
+        let public = serde_json::to_value(public_transcript_config(config)).unwrap();
+        assert_eq!(public["hasApiKey"], true);
+        assert_eq!(public["workspaceId"], "llm-first");
+        assert!(public["apiKey"].is_null());
+        store_transcript_config(&pool, GROQ_PROVIDER, "whisper-large-v3", None, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            load_transcript_config(&pool)
+                .await
+                .unwrap()
+                .unwrap()
+                .api_key
+                .as_deref(),
+            Some("groq-fixture")
+        );
+        store_transcript_config(
+            &pool,
+            DASHSCOPE_PROVIDER,
+            DASHSCOPE_MODEL,
+            Some("new-fixture"),
+            Some("llm-second"),
+        )
+        .await
+        .unwrap();
+        let saved = load_transcript_config(&pool).await.unwrap().unwrap();
+        assert_eq!(saved.workspace_id.as_deref(), Some("llm-second"));
+        assert_eq!(saved.api_key.as_deref(), Some("new-fixture"));
+        assert!(matches!(
+            prepare_adapter(Some(saved)).await.unwrap(),
+            PreparedAdapter::Streaming(_)
+        ));
     }
 }

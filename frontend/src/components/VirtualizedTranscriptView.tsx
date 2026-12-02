@@ -27,6 +27,7 @@ export interface VirtualizedTranscriptViewProps {
     showConfidence?: boolean;
     /** Completely disable auto-scroll behavior (for meeting details page) */
     disableAutoScroll?: boolean;
+    onSeek?: (timestamp: number) => void;
 
     // Pagination props (infinite scroll)
     hasMore?: boolean;
@@ -71,6 +72,9 @@ const TranscriptSegment = memo(function TranscriptSegment({
     confidence,
     isStreaming,
     showConfidence,
+    isDraft = false,
+    preserveText = false,
+    onSeek,
 }: {
     id: string;
     timestamp: number;
@@ -78,13 +82,27 @@ const TranscriptSegment = memo(function TranscriptSegment({
     confidence?: number;
     isStreaming: boolean;
     showConfidence: boolean;
+    isDraft?: boolean;
+    preserveText?: boolean;
+    onSeek?: (timestamp: number) => void;
 }) {
-    const displayText = cleanStopWords(text) || (text.trim() === '' ? '[静音]' : text);
+    const displayText = preserveText ? text : cleanStopWords(text) || (text.trim() === '' ? '[静音]' : text);
 
     return (
         <div id={`segment-${id}`} className="mb-3">
             <div className="flex items-start gap-2">
-                <Tooltip>
+                {isDraft ? (
+                    <span className="text-xs text-gray-400 mt-1 flex-shrink-0 min-w-[50px]">识别中</span>
+                ) : onSeek ? (
+                    <button
+                        type="button"
+                        onClick={() => onSeek(timestamp)}
+                        aria-label={`从 ${formatRecordingTime(timestamp)} 播放`}
+                        className="text-xs text-blue-700 mt-1 flex-shrink-0 min-w-[50px] hover:underline"
+                    >
+                        {formatRecordingTime(timestamp)}
+                    </button>
+                ) : <Tooltip>
                     <TooltipTrigger>
                         <span className="text-xs text-gray-400 mt-1 flex-shrink-0 min-w-[50px]">
                             {formatRecordingTime(timestamp)}
@@ -95,9 +113,9 @@ const TranscriptSegment = memo(function TranscriptSegment({
                             <ConfidenceIndicator confidence={confidence} showIndicator={showConfidence} />
                         )}
                     </TooltipContent>
-                </Tooltip>
+                </Tooltip>}
                 <div className="flex-1">
-                    {isStreaming ? (
+                    {isStreaming || isDraft ? (
                         <div className="bg-gray-100 border border-gray-200 rounded-lg px-3 py-2">
                             <p className="text-base text-gray-800 leading-relaxed">{displayText}</p>
                         </div>
@@ -119,6 +137,7 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
     enableStreaming = false,
     showConfidence = true,
     disableAutoScroll = false,
+    onSeek,
     hasMore = false,
     isLoadingMore = false,
     totalCount = 0,
@@ -296,6 +315,9 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
                                         confidence={segment.confidence}
                                         isStreaming={isStreaming}
                                         showConfidence={showConfidence}
+                                        isDraft={segment.isDraft}
+                                        preserveText={segment.preserveText}
+                                        onSeek={onSeek}
                                     />
                                 </div>
                             );
@@ -352,6 +374,9 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
                                         confidence={segment.confidence}
                                         isStreaming={isStreaming}
                                         showConfidence={showConfidence}
+                                        isDraft={segment.isDraft}
+                                        preserveText={segment.preserveText}
+                                        onSeek={onSeek}
                                     />
                                 </motion.div>
                             );

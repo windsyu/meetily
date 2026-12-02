@@ -73,4 +73,8 @@ For audio changes, start in the relevant subsystem:
 
 Local speech recognition is implemented through the Whisper and Parakeet providers under [audio/transcription/](../frontend/src-tauri/src/audio/transcription/). Whisper model discovery, downloads, loading, and cached context are managed by [whisper_engine.rs](../frontend/src-tauri/src/whisper_engine/whisper_engine.rs).
 
+Meetily also supports opt-in cloud transcription under **设置 → 转录**. Groq transcribes completed speech chunks. Choose **云端转录（阿里云百炼）** and enter a Beijing (华北 2) Workspace ID and its API Key to use `qwen-audio-3.1-asr-flash-streaming` without downloading a local model. Leave the key blank to reuse it for the same workspace. Key status is shown without returning the key to the UI; the key is stored in the local settings database. Use automatic language detection for mixed-language speech.
+
+Bailian receives VAD-selected audio while the user is still speaking. The native worker streams interim sentence updates separately from final transcripts, and only final sentences enter the saved transcript. Stopping drains the audio pipeline and waits for the final sentence; a cloud failure does not interrupt the local mixed recording. In a saved meeting with audio, click a transcript timestamp to play from that point. File import and retranscription still use local models.
+
 Model directories and acceleration behavior depend on application configuration and the compiled backend. Use the current initialization and loading code as the source of truth rather than hardcoding storage paths or assuming runtime GPU fallback. See the [build instructions](BUILDING.md) and [GPU acceleration guide](GPU_ACCELERATION.md) for platform setup.

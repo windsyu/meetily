@@ -122,6 +122,11 @@ interface LanguageSelectionProps {
   provider?: string;
 }
 
+const BAILIAN_LANGUAGES = new Set([
+  'auto', 'zh', 'en', 'ja', 'ko', 'vi', 'th', 'id', 'ms', 'tl', 'hi', 'ar', 'fr', 'de', 'es', 'pt',
+  'ru', 'it', 'nl', 'sv', 'da', 'fi', 'no', 'el', 'pl', 'cs', 'hu', 'ro', 'bg', 'hr', 'sk',
+]);
+
 export function LanguageSelection({
   selectedLanguage,
   onLanguageChange,
@@ -133,13 +138,16 @@ export function LanguageSelection({
 
   // Parakeet only supports auto-detection (doesn't support manual language selection)
   const isParakeet = provider === 'parakeet';
+  const isBailian = provider === 'dashscope';
   const isCloud = getProviderCommands(provider) === null;
-  const activeLanguage = isCloud && selectedLanguage === 'auto-translate' ? 'auto' : selectedLanguage;
   const availableLanguages = isParakeet
     ? LANGUAGES.filter(lang => lang.code === 'auto' || lang.code === 'auto-translate')
-    : isCloud
+    : isBailian
+      ? LANGUAGES.filter(lang => BAILIAN_LANGUAGES.has(lang.code))
+      : isCloud
       ? LANGUAGES.filter(lang => lang.code === 'auto' || lang.code.length === 2)
       : LANGUAGES;
+  const activeLanguage = availableLanguages.some(lang => lang.code === selectedLanguage) ? selectedLanguage : 'auto';
 
   const handleLanguageChange = async (languageCode: string) => {
     setSaving(true);

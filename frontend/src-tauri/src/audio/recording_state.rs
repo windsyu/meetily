@@ -3,6 +3,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tokio::sync::mpsc;
 use anyhow::Result;
+use uuid::Uuid;
 
 use super::devices::AudioDevice;
 use super::buffer_pool::AudioBufferPool;
@@ -99,6 +100,7 @@ pub struct RecordingStats {
 
 /// Unified state management for audio recording
 pub struct RecordingState {
+    pub(super) recording_id: Uuid,
     #[cfg(target_os = "linux")]
     pub(crate) capture_cancel: Mutex<Arc<AtomicBool>>,
     // Core recording state
@@ -134,6 +136,7 @@ pub struct RecordingState {
 impl RecordingState {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
+            recording_id: Uuid::new_v4(),
             #[cfg(target_os = "linux")]
             capture_cancel: Mutex::new(Arc::new(AtomicBool::new(false))),
             is_recording: AtomicBool::new(false),
@@ -186,7 +189,17 @@ impl RecordingState {
             return Err(anyhow::anyhow!("Recording is already paused"));
         }
 
+        let audio_sender = self.audio_sender.lock().unwrap();
         self.is_paused.store(true, Ordering::SeqCst);
+        if let Some(sender) = audio_sender.as_ref() {
+            let _ = sender.send(AudioChunk {
+                data: Vec::new(),
+                sample_rate: 16000,
+                timestamp: 0.0,
+                chunk_id: super::pipeline::PAUSE_AUDIO_CHUNK_ID,
+                device_type: DeviceType::Microphone,
+            });
+        }
         *self.pause_start.lock().unwrap() = Some(Instant::now());
         log::info!("Recording paused");
         Ok(())
@@ -246,12 +259,13 @@ impl RecordingState {
     }
 
     pub fn send_audio_chunk(&self, chunk: AudioChunk) -> Result<()> {
+        let audio_sender = self.audio_sender.lock().unwrap();
         // Don't send audio chunks when paused
         if self.is_paused() {
             return Ok(()); // Silently discard chunks while paused
         }
 
-        if let Some(sender) = self.audio_sender.lock().unwrap().as_ref() {
+        if let Some(sender) = audio_sender.as_ref() {
             sender.send(chunk).map_err(|_| anyhow::anyhow!("Failed to send audio chunk"))?;
 
             // Update statistics
@@ -410,6 +424,7 @@ impl RecordingState {
 impl Default for RecordingState {
     fn default() -> Self {
         Self {
+            recording_id: Uuid::new_v4(),
             #[cfg(target_os = "linux")]
             capture_cancel: Mutex::new(Arc::new(AtomicBool::new(false))),
             is_recording: AtomicBool::new(false),

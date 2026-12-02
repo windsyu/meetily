@@ -2,9 +2,12 @@
 //
 // Parallel transcription worker pool and chunk processing logic.
 
+use super::engine::PreparedAdapter;
 use super::provider::{
-    TranscriptResult, TranscriptionError, TranscriptionProvider, TRANSCRIPTION_SAMPLE_RATE,
+    TimingSource, TranscriptResult, TranscriptionError, TranscriptionProvider,
+    TRANSCRIPTION_SAMPLE_RATE,
 };
+use crate::audio::pipeline::TranscriptionReceiver;
 use crate::audio::recording_saver::{RecordingTranscripts, TranscriptSegment};
 use crate::audio::AudioChunk;
 use log::{debug, error, info, warn};
@@ -13,14 +16,15 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Runtime};
+use tokio::sync::oneshot;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 
 // Sequence counter for transcript updates
-static SEQUENCE_COUNTER: AtomicU64 = AtomicU64::new(0);
+pub(super) static SEQUENCE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 // Speech detection flag - reset per recording session
-static SPEECH_DETECTED_EMITTED: AtomicBool = AtomicBool::new(false);
+pub(super) static SPEECH_DETECTED_EMITTED: AtomicBool = AtomicBool::new(false);
 
 /// Reset the speech detected flag for a new recording session
 pub fn reset_speech_detected_flag() {
@@ -167,15 +171,22 @@ pub struct TranscriptUpdate {
     pub sequence_id: u64,
     pub chunk_start_time: f64, // Legacy field, kept for compatibility
     pub is_partial: bool,
-    pub confidence: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<f32>,
     // NEW: Recording-relative timestamps for playback sync
     pub audio_start_time: f64, // Seconds from recording start (e.g., 125.3)
     pub audio_end_time: f64,   // Seconds from recording start (e.g., 128.6)
     pub duration: f64,         // Segment duration in seconds (e.g., 3.3)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recording_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timing_source: Option<TimingSource>,
 }
 
 pub struct TranscriptionTask {
-    pub(crate) adapter: Arc<dyn TranscriptionProvider>,
+    pub(crate) adapter: PreparedAdapter,
     worker: JoinHandle<()>,
     cancel: CancellationToken,
 }
@@ -208,15 +219,72 @@ impl Drop for TranscriptionTask {
 /// Optimized parallel transcription task ensuring ZERO chunk loss
 pub(in crate::audio) fn start_transcription_task<R: Runtime>(
     app: AppHandle<R>,
+    receiver: TranscriptionReceiver,
+    adapter: PreparedAdapter,
+    transcripts: RecordingTranscripts,
+    recording_id: String,
+    wait_for_start: oneshot::Receiver<()>,
+) -> TranscriptionTask {
+    match (receiver, adapter) {
+        (TranscriptionReceiver::Segments(receiver), PreparedAdapter::Segmented(adapter)) => {
+            start_segmented_worker(
+                app,
+                receiver,
+                adapter,
+                transcripts,
+                recording_id,
+                wait_for_start,
+            )
+        }
+        (
+            TranscriptionReceiver::Stream { receiver, overflow },
+            PreparedAdapter::Streaming(provider),
+        ) => {
+            let cancel = CancellationToken::new();
+            let worker_provider = provider.clone();
+            let worker_cancel = cancel.clone();
+            let language = crate::get_language_preference_internal();
+            let worker = tokio::spawn(async move {
+                if wait_for_start.await.is_ok() {
+                    super::streaming_worker::run(
+                        app,
+                        worker_provider,
+                        receiver,
+                        transcripts,
+                        worker_cancel,
+                        overflow,
+                        language,
+                        recording_id,
+                    )
+                    .await;
+                }
+            });
+            TranscriptionTask {
+                adapter: PreparedAdapter::Streaming(provider),
+                worker,
+                cancel,
+            }
+        }
+        _ => unreachable!("transcription input must match the prepared adapter"),
+    }
+}
+
+fn start_segmented_worker<R: Runtime>(
+    app: AppHandle<R>,
     transcription_receiver: tokio::sync::mpsc::UnboundedReceiver<AudioChunk>,
     adapter: Arc<dyn TranscriptionProvider>,
     transcripts: RecordingTranscripts,
+    recording_id: String,
+    wait_for_start: oneshot::Receiver<()>,
 ) -> TranscriptionTask {
     let cancel = CancellationToken::new();
     let worker_cancel = cancel.clone();
     let worker_adapter = Arc::clone(&adapter);
     let language = crate::get_language_preference_internal();
     let worker = tokio::spawn(async move {
+        if wait_for_start.await.is_err() {
+            return;
+        }
         info!(
             "Starting transcription worker for {}",
             worker_adapter.provider_name()
@@ -238,6 +306,7 @@ pub(in crate::audio) fn start_transcription_task<R: Runtime>(
             let chunks_completed_clone = chunks_completed.clone();
             let chunks_queued_clone = chunks_queued.clone();
             let transcripts = transcripts.clone();
+            let recording_id = recording_id.clone();
 
             workers.spawn(async move {
                 let mut stats = WorkerLogStats::default();
@@ -309,10 +378,13 @@ pub(in crate::audio) fn start_transcription_task<R: Runtime>(
                                     sequence_id,
                                     chunk_start_time: chunk_timestamp,
                                     is_partial: result.is_partial,
-                                    confidence: result.confidence.unwrap_or(0.85),
+                                    confidence: Some(result.confidence.unwrap_or(0.85)),
                                     audio_start_time: chunk_timestamp,
                                     audio_end_time: chunk_timestamp + chunk_duration,
                                     duration: chunk_duration,
+                                    recording_id: Some(recording_id.clone()),
+                                    draft_id: None,
+                                    timing_source: None,
                                 };
 
                                 if app_clone.emit("transcript-update", &update).is_ok() {
@@ -331,6 +403,7 @@ pub(in crate::audio) fn start_transcription_task<R: Runtime>(
                                         display_time: update.timestamp,
                                         confidence: update.confidence,
                                         sequence_id,
+                                        timing_source: None,
                                     })
                                     .await;
                             } else {
@@ -441,13 +514,16 @@ pub(in crate::audio) fn start_transcription_task<R: Runtime>(
         );
     });
     TranscriptionTask {
-        adapter,
+        adapter: PreparedAdapter::Segmented(adapter),
         worker,
         cancel,
     }
 }
 
-fn emit_transcription_failure<R: Runtime>(app: &AppHandle<R>, error: &TranscriptionError) {
+pub(super) fn emit_transcription_failure<R: Runtime>(
+    app: &AppHandle<R>,
+    error: &TranscriptionError,
+) {
     let message = error.to_string();
     let _ = app.emit("transcription-warning", &message);
     let _ = app.emit(
@@ -487,7 +563,7 @@ async fn transcribe_chunk(
 }
 
 /// Format current timestamp (wall-clock time)
-fn format_current_timestamp() -> String {
+pub(super) fn format_current_timestamp() -> String {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default();
@@ -568,7 +644,7 @@ mod tests {
         )
         .unwrap();
         let mut task = TranscriptionTask {
-            adapter: Arc::new(adapter),
+            adapter: PreparedAdapter::Segmented(Arc::new(adapter)),
             worker,
             cancel,
         };

@@ -28,11 +28,12 @@ describe('transcription model readiness', () => {
     expect(getProviderCommands('constructor')).toBeNull();
   });
 
-  test('allows Groq readiness to be checked by the native recording command', async () => {
+  test('allows cloud readiness to be checked by the native recording command', async () => {
     const invokeLocal = async () => {
       throw new Error('A cloud provider should not require a local model');
     };
     expect(await checkLocalRecordingModel('groq', invokeLocal)).toBeTrue();
+    expect(await checkLocalRecordingModel('dashscope', invokeLocal)).toBeTrue();
     expect(await checkLocalRecordingModel(null, invokeLocal)).toBeTrue();
   });
 

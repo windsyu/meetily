@@ -11,6 +11,7 @@ import { listen, UnlistenFn } from '@tauri-apps/api/event';
 export type StopOutcome = 'stopped' | 'already_stopping' | 'not_active';
 
 export interface RecordingState {
+  recording_id?: string;
   is_recording: boolean;
   is_paused: boolean;
   is_active: boolean;
@@ -18,8 +19,13 @@ export interface RecordingState {
   active_duration: number | null;
 }
 
+export interface RecordingStartedPayload {
+  recording_id: string;
+}
+
 export interface RecordingStoppedPayload {
   message: string;
+  recording_id?: string;
   folder_path?: string;
   meeting_name?: string;
 }
@@ -72,6 +78,10 @@ export class RecordingService {
    */
   async getRecordingMeetingName(): Promise<string | null> {
     return invoke<string | null>('get_recording_meeting_name');
+  }
+
+  async getMeetingFolderPath(): Promise<string | null> {
+    return invoke<string | null>('get_meeting_folder_path');
   }
 
   /**
@@ -135,8 +145,10 @@ export class RecordingService {
    * @param callback - Function to call when recording starts
    * @returns Promise that resolves to unlisten function
    */
-  async onRecordingStarted(callback: () => void): Promise<UnlistenFn> {
-    return listen('recording-started', callback);
+  async onRecordingStarted(callback: (payload: RecordingStartedPayload) => void): Promise<UnlistenFn> {
+    return listen<RecordingStartedPayload>('recording-started', (event) => {
+      callback(event.payload);
+    });
   }
 
   /**

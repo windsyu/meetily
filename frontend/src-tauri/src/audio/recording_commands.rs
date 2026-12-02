@@ -126,26 +126,35 @@ fn take_for_stop<'a, T>(
 fn finalize_recording_start<R: Runtime>(
     app: &AppHandle<R>,
     manager: RecordingManager,
-    receiver: tokio::sync::mpsc::UnboundedReceiver<super::AudioChunk>,
-    adapter: Arc<dyn transcription::TranscriptionProvider>,
-) {
+    receiver: super::pipeline::TranscriptionReceiver,
+    adapter: transcription::PreparedAdapter,
+    mut started_event: serde_json::Value,
+) -> Result<(), String> {
     info!("🔍 Setting IS_RECORDING to true and resetting SPEECH_DETECTED_EMITTED");
     MIC_FALLBACK_FAILED_ATTEMPTS.store(0, Ordering::SeqCst); // fresh mic-recovery budget per session
     reset_speech_detected_flag(); // reset speech-detected emit latch for the new session
     let transcripts = manager.transcripts();
+    let recording_id = manager.get_state().recording_id.to_string();
+    let (started, wait_for_start) = tokio::sync::oneshot::channel();
     *RECORDING_MANAGER.lock().unwrap() = Some(manager);
     *TRANSCRIPTION_TASK.lock().unwrap() = Some(transcription::start_transcription_task(
         app.clone(),
         receiver,
         adapter,
         transcripts,
+        recording_id.clone(),
+        wait_for_start,
     ));
     IS_RECORDING.store(true, Ordering::SeqCst);
+    started_event["recording_id"] = serde_json::json!(recording_id);
+    let result = app.emit("recording-started", started_event);
+    let _ = started.send(());
+    result.map_err(|error| error.to_string())
 }
 
 async fn prepare_recording_adapter<R: Runtime>(
     app: &AppHandle<R>,
-) -> Result<Arc<dyn transcription::TranscriptionProvider>, String> {
+) -> Result<transcription::PreparedAdapter, String> {
     transcription::prepare_transcription(app).await.map_err(|message| {
         let _ = app.emit(
             "transcription-error",
@@ -554,7 +563,12 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
 
     // Start recording with resolved devices (replaces start_recording_with_defaults_and_auto_save call)
     let transcription_receiver = manager
-        .start_recording(microphone_device, system_device, auto_save)
+        .start_recording(
+            microphone_device,
+            system_device,
+            auto_save,
+            matches!(adapter, transcription::PreparedAdapter::Streaming(_)),
+        )
         .await
         .map_err(|error| map_recording_start_error(&app, error))?;
 
@@ -580,18 +594,18 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
     let device_event_receiver = manager.take_device_event_receiver();
     let session = manager.get_state().clone();
 
-    finalize_recording_start(&app, manager, transcription_receiver, adapter);
+    let started = finalize_recording_start(&app, manager, transcription_receiver, adapter, serde_json::json!({
+        "message": "Recording started successfully with parallel processing",
+        "devices": ["Default Microphone", "Default System Audio"],
+        "workers": 3
+    }));
     drop(engine_lifecycle_guard);
     if let Some(receiver) = device_event_receiver {
         spawn_device_event_processor(app.clone(), receiver, session, (preferred_mic_name.is_none(), preferred_system_name.is_none()));
     }
 
     // Emit success event
-    app.emit("recording-started", serde_json::json!({
-        "message": "Recording started successfully with parallel processing",
-        "devices": ["Default Microphone", "Default System Audio"],
-        "workers": 3
-    })).map_err(|e| e.to_string())?;
+    started?;
 
     // Update tray menu to reflect recording state
     crate::tray::update_tray_menu(&app);
@@ -702,7 +716,12 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
 
     // Start recording with specified devices and auto_save setting
     let transcription_receiver = manager
-        .start_recording(mic_device, system_device, auto_save)
+        .start_recording(
+            mic_device,
+            system_device,
+            auto_save,
+            matches!(adapter, transcription::PreparedAdapter::Streaming(_)),
+        )
         .await
         .map_err(|error| map_recording_start_error(&app, error))?;
 
@@ -728,21 +747,21 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
     let device_event_receiver = manager.take_device_event_receiver();
     let session = manager.get_state().clone();
 
-    finalize_recording_start(&app, manager, transcription_receiver, adapter);
+    let started = finalize_recording_start(&app, manager, transcription_receiver, adapter, serde_json::json!({
+        "message": "Recording started with custom devices and parallel processing",
+        "devices": [
+            mic_device_name.as_deref().unwrap_or("Default Microphone"),
+            system_device_name.as_deref().unwrap_or("Default System Audio")
+        ],
+        "workers": 3
+    }));
     drop(engine_lifecycle_guard);
     if let Some(receiver) = device_event_receiver {
         spawn_device_event_processor(app.clone(), receiver, session, (mic_device_name.is_none(), system_device_name.is_none()));
     }
 
     // Emit success event
-    app.emit("recording-started", serde_json::json!({
-        "message": "Recording started with custom devices and parallel processing",
-        "devices": [
-            mic_device_name.unwrap_or_else(|| "Default Microphone".to_string()),
-            system_device_name.unwrap_or_else(|| "Default System Audio".to_string())
-        ],
-        "workers": 3
-    })).map_err(|e| e.to_string())?;
+    started?;
 
     // Update tray menu to reflect recording state
     crate::tray::update_tray_menu(&app);
@@ -870,7 +889,12 @@ async fn stop_recording_for_session<R: Runtime>(
             }
         });
 
-        if let Err(error) = task.drain(std::time::Duration::from_secs(600)).await {
+        let drain_timeout = if matches!(task.adapter, transcription::PreparedAdapter::Streaming(_)) {
+            std::time::Duration::from_secs(15)
+        } else {
+            std::time::Duration::from_secs(600)
+        };
+        if let Err(error) = task.drain(drain_timeout).await {
             warn!("Transcription drain ended: {error}");
         }
 
@@ -997,12 +1021,13 @@ async fn stop_recording_for_session<R: Runtime>(
     );
 
     // Perform final cleanup with the manager if available
-    let (meeting_folder, meeting_name) = if let Some(mut manager) = manager_for_cleanup {
+    let (meeting_folder, meeting_name, recording_id) = if let Some(mut manager) = manager_for_cleanup {
         info!("🧹 Performing final cleanup and saving recording data");
 
         // Extract meeting info BEFORE async operations
         let meeting_folder = manager.get_meeting_folder();
         let meeting_name = manager.get_meeting_name();
+        let recording_id = manager.get_state().recording_id;
 
         match tokio::time::timeout(
             tokio::time::Duration::from_secs(300), // 5 minutes max for file I/O
@@ -1021,10 +1046,10 @@ async fn stop_recording_for_session<R: Runtime>(
             }
         }
 
-        (meeting_folder, meeting_name)
+        (meeting_folder, meeting_name, Some(recording_id))
     } else {
         info!("ℹ️ No recording manager available for cleanup");
-        (None, None)
+        (None, None, None)
     };
 
     // Set recording flag to false
@@ -1067,6 +1092,7 @@ async fn stop_recording_for_session<R: Runtime>(
         "recording-stopped",
         serde_json::json!({
             "message": "Recording stopped - frontend will save after all transcripts received",
+            "recording_id": recording_id,
             "folder_path": folder_path_str,
             "meeting_name": meeting_name_str
         }),
@@ -1181,6 +1207,7 @@ pub async fn get_recording_state() -> serde_json::Value {
 
     if let Some(manager) = manager_guard.as_ref() {
         serde_json::json!({
+            "recording_id": manager.get_state().recording_id.to_string(),
             "is_recording": is_recording,
             "is_paused": manager.is_paused(),
             "is_active": manager.is_active(),

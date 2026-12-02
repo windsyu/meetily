@@ -7,7 +7,9 @@
 
 import { invoke } from '@tauri-apps/api/core';
 import { listen, UnlistenFn } from '@tauri-apps/api/event';
-import { TranscriptUpdate, Transcript } from '@/types';
+import type { TranscriptUpdate, Transcript, TranscriptDraftUpdate } from '@/types';
+
+type TranscriptHistorySegment = Omit<Transcript, 'timestamp'> & { display_time: string };
 
 export interface TranscriptionStatus {
   chunks_in_queue: number;
@@ -35,8 +37,8 @@ export class TranscriptService {
    * Get transcript history from backend (for reload sync)
    * @returns Promise<Transcript[]>
    */
-  async getTranscriptHistory(): Promise<Transcript[]> {
-    return invoke<Transcript[]>('get_transcript_history');
+  async getTranscriptHistory(): Promise<TranscriptHistorySegment[]> {
+    return invoke<TranscriptHistorySegment[]>('get_transcript_history');
   }
 
   /**
@@ -56,6 +58,12 @@ export class TranscriptService {
    */
   async onTranscriptUpdate(callback: (update: TranscriptUpdate) => void): Promise<UnlistenFn> {
     return listen<TranscriptUpdate>('transcript-update', (event) => {
+      callback(event.payload);
+    });
+  }
+
+  async onTranscriptDraftUpdate(callback: (update: TranscriptDraftUpdate) => void): Promise<UnlistenFn> {
+    return listen<TranscriptDraftUpdate>('transcript-draft-update', (event) => {
       callback(event.payload);
     });
   }

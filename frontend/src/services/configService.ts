@@ -53,8 +53,11 @@ export class ConfigService {
    * Get saved transcript model configuration
    * @returns Promise with { provider, model, apiKey }
    */
-  async getTranscriptConfig(): Promise<TranscriptModelProps> {
-    return invoke<TranscriptModelProps>('api_get_transcript_config');
+  async getTranscriptConfig(): Promise<TranscriptModelProps | null> {
+    const config = await invoke<TranscriptModelProps | null>('api_get_transcript_config');
+    if (!config) return null;
+    const { provider, model, workspaceId, hasApiKey } = config;
+    return { provider, model, workspaceId, hasApiKey };
   }
 
   /**

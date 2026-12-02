@@ -200,6 +200,38 @@ impl SettingsRepository {
         Ok(())
     }
 
+    pub(crate) async fn save_dashscope_config(
+        pool: &SqlitePool,
+        model: &str,
+        workspace_id: &str,
+        api_key: Option<&str>,
+    ) -> Result<bool, sqlx::Error> {
+        if let Some(api_key) = api_key {
+            sqlx::query(
+                "INSERT INTO transcript_settings (id, provider, model, dashscopeWorkspaceId, dashscopeApiKey)
+                 VALUES ('1', 'dashscope', ?, ?, ?)
+                 ON CONFLICT(id) DO UPDATE SET provider = excluded.provider, model = excluded.model,
+                     dashscopeWorkspaceId = excluded.dashscopeWorkspaceId, dashscopeApiKey = excluded.dashscopeApiKey",
+            )
+            .bind(model)
+            .bind(workspace_id)
+            .bind(api_key)
+            .execute(pool)
+            .await?;
+            return Ok(true);
+        }
+
+        let updated = sqlx::query(
+            "UPDATE transcript_settings SET provider = 'dashscope', model = ?
+             WHERE id = '1' AND dashscopeWorkspaceId = ? AND length(trim(dashscopeApiKey)) > 0",
+        )
+        .bind(model)
+        .bind(workspace_id)
+        .execute(pool)
+        .await?;
+        Ok(updated.rows_affected() == 1)
+    }
+
     pub async fn get_transcript_api_key(
         pool: &SqlitePool,
         provider: &str,

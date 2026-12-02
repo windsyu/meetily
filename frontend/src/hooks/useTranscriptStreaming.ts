@@ -25,7 +25,8 @@ export function useTranscriptStreaming(
   const streamingIntervalRef = useRef<NodeJS.Timeout | null>(null);
 
   useEffect(() => {
-    if (!isRecording || !enableStreaming || segments.length === 0) {
+    const latestSegment = segments[segments.length - 1];
+    if (!isRecording || !enableStreaming || !latestSegment || latestSegment.preserveText) {
       // Clear streaming when not recording
       if (streamingIntervalRef.current) {
         clearInterval(streamingIntervalRef.current);
@@ -35,8 +36,6 @@ export function useTranscriptStreaming(
       lastSegmentIdRef.current = null;
       return;
     }
-
-    const latestSegment = segments[segments.length - 1];
 
     // Check if this is a new segment
     if (latestSegment.id !== lastSegmentIdRef.current) {
@@ -110,7 +109,7 @@ export function useTranscriptStreaming(
    * Get the display text for a segment, with streaming effect if applicable
    */
   const getDisplayText = (segment: TranscriptSegmentData): string => {
-    if (streamingSegment && segment.id === streamingSegment.id) {
+    if (!segment.preserveText && streamingSegment && segment.id === streamingSegment.id) {
       return streamingSegment.visibleText;
     }
     return segment.text;

@@ -10,6 +10,7 @@ import { usePermissionCheck } from '@/hooks/usePermissionCheck';
 import { ModalType } from '@/hooks/useModalState';
 import { useIsLinux } from '@/hooks/usePlatform';
 import { useMemo } from 'react';
+import type { TranscriptSegmentData } from '@/types';
 
 /**
  * TranscriptPanel Component
@@ -31,23 +32,32 @@ export function TranscriptPanel({
   showModal
 }: TranscriptPanelProps) {
   // Contexts
-  const { transcripts, transcriptContainerRef, copyTranscript } = useTranscripts();
+  const { transcripts, drafts, transcriptContainerRef, copyTranscript } = useTranscripts();
   const { transcriptModelConfig } = useConfig();
   const { isRecording, isPaused } = useRecordingState();
   const { checkPermissions, isChecking, hasSystemAudio, hasMicrophone } = usePermissionCheck();
   const isLinux = useIsLinux();
 
-  // Convert transcripts to segments for virtualized view
-  const segments = useMemo(() =>
-    transcripts.map(t => ({
-      id: t.id,
-      timestamp: t.audio_start_time ?? 0,
-      endTime: t.audio_end_time,
-      text: t.text,
-      confidence: t.confidence,
-    })),
-    [transcripts]
-  );
+  const segments = useMemo<TranscriptSegmentData[]>(() => {
+    const finalized = new Set(transcripts.map(transcript => transcript.draft_id));
+    return [
+      ...transcripts.map(transcript => ({
+        id: transcript.id,
+        timestamp: transcript.audio_start_time ?? 0,
+        endTime: transcript.audio_end_time,
+        text: transcript.text,
+        confidence: transcript.confidence,
+        preserveText: Boolean(transcript.draft_id || transcript.timing_source),
+      })),
+      ...drafts.filter(draft => !finalized.has(draft.id)).map(draft => ({
+        id: `bailian-${draft.id}`,
+        timestamp: 0,
+        text: draft.text,
+        isDraft: true,
+        preserveText: true,
+      })),
+    ];
+  }, [transcripts, drafts]);
 
   return (
     <div ref={transcriptContainerRef} className="w-full border-r border-gray-200 bg-white flex flex-col overflow-y-auto">
@@ -70,7 +80,7 @@ export function TranscriptPanel({
                     </span>
                   </Button>
                 )}
-                {transcriptModelConfig.provider === "localWhisper" &&
+                {['localWhisper', 'dashscope'].includes(transcriptModelConfig.provider) &&
                   <Button
                     variant="outline"
                     size="sm"

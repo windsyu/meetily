@@ -7,6 +7,45 @@ use std::time::Duration;
 /// Silero VAD only operates at 16kHz; input is resampled to this rate, and every
 /// sample count and timestamp inside this module is expressed in it.
 const VAD_SAMPLE_RATE: u32 = 16000;
+const POST_SPEECH_PAD: Duration = Duration::from_millis(400);
+const STREAM_FRAME_SAMPLES: usize = VAD_SAMPLE_RATE as usize / 10;
+
+#[derive(Debug)]
+pub(super) enum SpeechStreamEvent {
+    Audio { start_sample: usize, samples: Vec<f32> },
+    End,
+}
+
+#[derive(Default)]
+struct StreamCursor {
+    sent_until: usize,
+    start_floor: usize,
+    padding: usize,
+}
+
+impl StreamCursor {
+    fn append(
+        &mut self,
+        events: &mut Vec<SpeechStreamEvent>,
+        start_sample: usize,
+        samples: &[f32],
+        flush: bool,
+    ) {
+        let sent = self.sent_until.saturating_sub(start_sample).min(samples.len());
+        let mut position = start_sample + sent;
+        for frame in samples[sent..].chunks(STREAM_FRAME_SAMPLES) {
+            if !flush && frame.len() < STREAM_FRAME_SAMPLES {
+                break;
+            }
+            events.push(SpeechStreamEvent::Audio {
+                start_sample: position - self.padding,
+                samples: frame.to_vec(),
+            });
+            position += frame.len();
+            self.sent_until = position;
+        }
+    }
+}
 
 /// Represents a complete speech segment detected by VAD
 #[derive(Debug, Clone)]
@@ -30,6 +69,7 @@ pub struct ContinuousVadProcessor {
     speech_start_sample: usize,
     last_logged_state: bool,
     large_speech_buffer_warned: bool,
+    stream_cursor: StreamCursor,
 }
 
 impl ContinuousVadProcessor {
@@ -53,7 +93,7 @@ impl ContinuousVadProcessor {
         // speech delivery is tracked in #756.
         config.redemption_time = Duration::from_millis(redemption_time_ms as u64);
         config.pre_speech_pad = Duration::from_millis(300);   // Pre-speech padding for context
-        config.post_speech_pad = Duration::from_millis(400);  // Increased: more context at end
+        config.post_speech_pad = POST_SPEECH_PAD;
 
         // CRITICAL FIX: Increased min_speech_time to prevent tiny 40ms fragments
         // Previous: 100ms allowed too-short segments that Whisper rejects
@@ -84,6 +124,7 @@ impl ContinuousVadProcessor {
             speech_start_sample: 0,
             last_logged_state: false,
             large_speech_buffer_warned: false,
+            stream_cursor: StreamCursor::default(),
         })
     }
 
@@ -112,6 +153,53 @@ impl ContinuousVadProcessor {
         }
 
         Ok(completed_segments)
+    }
+
+    pub(super) fn process_audio_stream(&mut self, samples: &[f32]) -> Result<Vec<SpeechStreamEvent>> {
+        let segments = self.process_audio(samples)?;
+        let mut events = self.complete_stream_segments(segments, self.processed_samples);
+        if self.in_speech {
+            let post_padding = POST_SPEECH_PAD.as_millis() as usize * VAD_SAMPLE_RATE as usize / 1000;
+            let holdback = self.session.current_silence_samples().saturating_sub(post_padding);
+            let safe_end = self.processed_samples.saturating_sub(holdback);
+            let speech = self.session.get_current_speech();
+            let available = safe_end.saturating_sub(self.speech_start_sample).min(speech.len());
+            self.stream_cursor.append(
+                &mut events,
+                self.speech_start_sample,
+                &speech[..available],
+                false,
+            );
+        }
+        Ok(events)
+    }
+
+    pub(super) fn flush_stream(&mut self) -> Result<Vec<SpeechStreamEvent>> {
+        let real_end = self.processed_samples + self.buffer.len();
+        let segments = self.flush()?;
+        let events = self.complete_stream_segments(segments, real_end);
+        self.stream_cursor.padding += self.processed_samples.saturating_sub(real_end);
+        self.stream_cursor.start_floor = self.processed_samples;
+        self.stream_cursor.sent_until = self.stream_cursor.start_floor;
+        self.session.reset();
+        self.last_logged_state = false;
+        Ok(events)
+    }
+
+    fn complete_stream_segments(
+        &mut self,
+        segments: Vec<SpeechSegment>,
+        real_end: usize,
+    ) -> Vec<SpeechStreamEvent> {
+        let mut events = Vec::new();
+        for segment in segments {
+            let start = (segment.start_timestamp_ms * VAD_SAMPLE_RATE as f64 / 1000.0).round() as usize;
+            let available = real_end.saturating_sub(start).min(segment.samples.len());
+            self.stream_cursor.append(&mut events, start, &segment.samples[..available], true);
+            self.stream_cursor.sent_until = self.stream_cursor.start_floor;
+            events.push(SpeechStreamEvent::End);
+        }
+        events
     }
 
     /// Improved resampling from input sample rate to 16kHz with anti-aliasing
@@ -631,6 +719,55 @@ mod tests {
         let mut samples = vec![0.0f32; silence_samples];
         samples.extend_from_slice(&speech);
         samples
+    }
+
+    #[test]
+    fn streaming_audio_precedes_speech_end_and_flushes_only_real_samples() {
+        let audio = generate_late_speech_audio(2.0, 3.0, VAD_SAMPLE_RATE);
+        let mut processor = ContinuousVadProcessor::new(VAD_SAMPLE_RATE, 500).unwrap();
+        let mut streamed = processor.process_audio_stream(&audio).unwrap();
+        assert!(!streamed.is_empty());
+        assert!(streamed.iter().all(|event| matches!(event, SpeechStreamEvent::Audio { .. })));
+        streamed.extend(processor.flush_stream().unwrap());
+        assert!(matches!(streamed.pop(), Some(SpeechStreamEvent::End)));
+        let mut last_end = None;
+        for event in streamed {
+            let SpeechStreamEvent::Audio { start_sample, samples } = event else {
+                panic!("unexpected boundary");
+            };
+            assert!(start_sample > VAD_SAMPLE_RATE as usize);
+            if let Some(previous_end) = last_end {
+                assert_eq!(start_sample, previous_end);
+            }
+            let end = start_sample + samples.len();
+            assert_eq!(audio[start_sample..end], samples);
+            last_end = Some(end);
+        }
+        assert_eq!(last_end, Some(audio.len()));
+        assert!(processor.flush_stream().unwrap().is_empty());
+
+        let resumed_audio = generate_late_speech_audio(1.0, 3.0, VAD_SAMPLE_RATE);
+        let mut resumed = processor.process_audio_stream(&resumed_audio).unwrap();
+        resumed.extend(processor.flush_stream().unwrap());
+        let mut resumed_end = None;
+        for event in resumed {
+            if let SpeechStreamEvent::Audio { start_sample, samples } = event {
+                let start = start_sample - audio.len();
+                let end = start + samples.len();
+                assert_eq!(resumed_audio[start..end], samples);
+                resumed_end = Some(audio.len() + end);
+            }
+        }
+        assert_eq!(resumed_end, Some(audio.len() + resumed_audio.len()));
+    }
+
+    #[test]
+    fn streaming_ignores_short_noise_and_idle_audio() {
+        let mut processor = ContinuousVadProcessor::new(VAD_SAMPLE_RATE, 500).unwrap();
+        let transient = generate_late_speech_audio(0.4, 0.03, VAD_SAMPLE_RATE);
+        assert!(processor.process_audio_stream(&transient).unwrap().is_empty());
+        assert!(processor.process_audio_stream(&[0.0; 16_000]).unwrap().is_empty());
+        assert!(processor.flush_stream().unwrap().is_empty());
     }
 
     /// `speech_start_sample` records where the current utterance began, so it can
