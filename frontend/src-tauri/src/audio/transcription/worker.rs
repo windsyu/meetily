@@ -2,8 +2,10 @@
 //
 // Parallel transcription worker pool and chunk processing logic.
 
-use super::engine::TranscriptionEngine;
-use super::provider::TranscriptionError;
+use super::provider::{
+    TranscriptResult, TranscriptionError, TranscriptionProvider, TRANSCRIPTION_SAMPLE_RATE,
+};
+use crate::audio::recording_saver::{RecordingTranscripts, TranscriptSegment};
 use crate::audio::AudioChunk;
 use log::{debug, error, info, warn};
 use serde::{Deserialize, Serialize};
@@ -11,6 +13,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Runtime};
+use tokio::task::{JoinHandle, JoinSet};
+use tokio_util::sync::CancellationToken;
 
 // Sequence counter for transcript updates
 static SEQUENCE_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -27,10 +31,6 @@ pub fn reset_speech_detected_flag() {
 /// Filters empty/whitespace-only text; no confidence gating is applied.
 fn should_emit_transcript(text: &str) -> bool {
     !text.trim().is_empty()
-}
-
-fn should_log_transcript_snippet(accepted_count: u64) -> bool {
-    accepted_count <= 5 || accepted_count % 25 == 0
 }
 
 #[derive(Default)]
@@ -171,59 +171,85 @@ pub struct TranscriptUpdate {
     // NEW: Recording-relative timestamps for playback sync
     pub audio_start_time: f64, // Seconds from recording start (e.g., 125.3)
     pub audio_end_time: f64,   // Seconds from recording start (e.g., 128.6)
-    pub duration: f64,          // Segment duration in seconds (e.g., 3.3)
+    pub duration: f64,         // Segment duration in seconds (e.g., 3.3)
+}
+
+pub struct TranscriptionTask {
+    pub(crate) adapter: Arc<dyn TranscriptionProvider>,
+    worker: JoinHandle<()>,
+    cancel: CancellationToken,
+}
+
+impl TranscriptionTask {
+    pub(crate) async fn drain(&mut self, wait: Duration) -> Result<(), String> {
+        match tokio::time::timeout(wait, &mut self.worker).await {
+            Ok(result) => result.map_err(|error| error.to_string()),
+            Err(_) => {
+                self.cancel.cancel();
+                (&mut self.worker)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                Err("Transcription drain timed out; remaining requests were cancelled".into())
+            }
+        }
+    }
+}
+
+impl Drop for TranscriptionTask {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        self.worker.abort();
+    }
 }
 
 // NOTE: get_transcript_history and get_recording_meeting_name functions
 // have been moved to recording_commands.rs where they have access to RECORDING_MANAGER
 
 /// Optimized parallel transcription task ensuring ZERO chunk loss
-pub fn start_transcription_task<R: Runtime>(
+pub(in crate::audio) fn start_transcription_task<R: Runtime>(
     app: AppHandle<R>,
     transcription_receiver: tokio::sync::mpsc::UnboundedReceiver<AudioChunk>,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        info!("Starting transcription worker task");
-
-        let transcription_engine = match super::engine::get_or_init_transcription_engine(&app).await {
-            Ok(engine) => engine,
-            Err(e) => {
-                error!("Failed to initialize transcription engine");
-                let _ = app.emit("transcription-error", serde_json::json!({
-                    "error": e,
-                    "userMessage": "Recording failed: Unable to initialize speech recognition. Please check your model settings.",
-                    "actionable": true,
-                    "phase": "active"
-                }));
-                return;
-            }
-        };
+    adapter: Arc<dyn TranscriptionProvider>,
+    transcripts: RecordingTranscripts,
+) -> TranscriptionTask {
+    let cancel = CancellationToken::new();
+    let worker_cancel = cancel.clone();
+    let worker_adapter = Arc::clone(&adapter);
+    let language = crate::get_language_preference_internal();
+    let worker = tokio::spawn(async move {
+        info!(
+            "Starting transcription worker for {}",
+            worker_adapter.provider_name()
+        );
 
         const NUM_WORKERS: usize = 1;
         let (work_sender, work_receiver) = tokio::sync::mpsc::unbounded_channel::<AudioChunk>();
         let work_receiver = Arc::new(tokio::sync::Mutex::new(work_receiver));
         let chunks_queued = Arc::new(AtomicU64::new(0));
         let chunks_completed = Arc::new(AtomicU64::new(0));
-        let mut worker_handles = Vec::new();
+        let mut workers = JoinSet::new();
 
         for worker_id in 0..NUM_WORKERS {
-            let engine_clone = match &transcription_engine {
-                TranscriptionEngine::Whisper(e) => TranscriptionEngine::Whisper(e.clone()),
-                TranscriptionEngine::Parakeet(e) => TranscriptionEngine::Parakeet(e.clone()),
-                TranscriptionEngine::Provider(p) => TranscriptionEngine::Provider(p.clone()),
-            };
+            let adapter = Arc::clone(&worker_adapter);
+            let language = language.clone();
+            let cancel = worker_cancel.clone();
             let app_clone = app.clone();
             let work_receiver_clone = work_receiver.clone();
             let chunks_completed_clone = chunks_completed.clone();
             let chunks_queued_clone = chunks_queued.clone();
+            let transcripts = transcripts.clone();
 
-            worker_handles.push(tokio::spawn(async move {
+            workers.spawn(async move {
                 let mut stats = WorkerLogStats::default();
                 let mut last_summary = Instant::now();
 
-                while let Some(chunk) = {
-                    let mut receiver = work_receiver_clone.lock().await;
-                    receiver.recv().await
+                while let Some(chunk) = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => None,
+                    chunk = async {
+                        let mut receiver = work_receiver_clone.lock().await;
+                        receiver.recv().await
+                    } => chunk,
                 } {
                     stats.queued += 1;
                     let queued = chunks_queued_clone.load(Ordering::SeqCst);
@@ -236,86 +262,95 @@ pub fn start_transcription_task<R: Runtime>(
                     let chunk_duration = chunk.data.len() as f64 / chunk.sample_rate as f64;
                     let processing_started = Instant::now();
 
-                    if !engine_clone.is_model_loaded().await {
-                        stats.record_failure(WorkerFailureCategory::ModelNotLoaded);
-                    } else {
-                        match transcribe_chunk_with_provider(&engine_clone, chunk, &app_clone).await {
-                            Ok((transcript, confidence_opt, is_partial)) => {
-                                if let Some(confidence) = confidence_opt {
-                                    stats.confidence_total += confidence as f64;
-                                    stats.confidence_count += 1;
-                                }
+                    let result = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => break,
+                        result = async {
+                            if !adapter.is_model_loaded().await {
+                                return Err(TranscriptionError::ModelNotLoaded);
+                            }
+                            transcribe_chunk(adapter.as_ref(), chunk, language.clone()).await
+                        } => result,
+                    };
 
-                                if should_emit_transcript(&transcript) {
-                                    if SPEECH_DETECTED_EMITTED
-                                        .compare_exchange(
-                                            false,
-                                            true,
-                                            Ordering::SeqCst,
-                                            Ordering::SeqCst,
+                    match result {
+                        Ok(result) => {
+                            if let Some(confidence) = result.confidence {
+                                stats.confidence_total += confidence as f64;
+                                stats.confidence_count += 1;
+                            }
+
+                            if should_emit_transcript(&result.text) {
+                                if SPEECH_DETECTED_EMITTED
+                                    .compare_exchange(
+                                        false,
+                                        true,
+                                        Ordering::SeqCst,
+                                        Ordering::SeqCst,
+                                    )
+                                    .is_ok()
+                                    && app_clone
+                                        .emit(
+                                            "speech-detected",
+                                            serde_json::json!({
+                                                "message": "Speech activity detected"
+                                            }),
                                         )
-                                        .is_ok()
-                                        && app_clone
-                                            .emit(
-                                                "speech-detected",
-                                                serde_json::json!({
-                                                    "message": "Speech activity detected"
-                                                }),
-                                            )
-                                            .is_err()
-                                    {
-                                        stats.record_failure(WorkerFailureCategory::SpeechDetectedEmit);
-                                    }
-
-                                    let sequence_id =
-                                        SEQUENCE_COUNTER.fetch_add(1, Ordering::SeqCst);
-                                    let update = TranscriptUpdate {
-                                        text: transcript,
-                                        timestamp: format_current_timestamp(),
-                                        source: "Audio".to_string(),
-                                        sequence_id,
-                                        chunk_start_time: chunk_timestamp,
-                                        is_partial,
-                                        confidence: confidence_opt.unwrap_or(0.85),
-                                        audio_start_time: chunk_timestamp,
-                                        audio_end_time: chunk_timestamp + chunk_duration,
-                                        duration: chunk_duration,
-                                    };
-
-                                    if app_clone.emit("transcript-update", &update).is_ok() {
-                                        stats.emitted += 1;
-                                        #[cfg(debug_assertions)]
-                                        if should_log_transcript_snippet(stats.emitted) {
-                                            debug!(
-                                                "accepted transcript result #{}: {}",
-                                                stats.emitted,
-                                                crate::utils::log_snippet(&update.text, 200)
-                                            );
-                                        }
-                                    } else {
-                                        stats.record_failure(WorkerFailureCategory::TranscriptUpdateEmit);
-                                    }
-                                } else {
-                                    stats.empty += 1;
+                                        .is_err()
+                                {
+                                    stats.record_failure(WorkerFailureCategory::SpeechDetectedEmit);
                                 }
+
+                                let sequence_id = SEQUENCE_COUNTER.fetch_add(1, Ordering::SeqCst);
+                                let update = TranscriptUpdate {
+                                    text: result.text,
+                                    timestamp: format_current_timestamp(),
+                                    source: "Audio".to_string(),
+                                    sequence_id,
+                                    chunk_start_time: chunk_timestamp,
+                                    is_partial: result.is_partial,
+                                    confidence: result.confidence.unwrap_or(0.85),
+                                    audio_start_time: chunk_timestamp,
+                                    audio_end_time: chunk_timestamp + chunk_duration,
+                                    duration: chunk_duration,
+                                };
+
+                                if app_clone.emit("transcript-update", &update).is_ok() {
+                                    stats.emitted += 1;
+                                } else {
+                                    stats.record_failure(WorkerFailureCategory::TranscriptUpdateEmit);
+                                }
+
+                                transcripts
+                                    .persist(TranscriptSegment {
+                                        id: format!("seg_{sequence_id}"),
+                                        text: update.text,
+                                        audio_start_time: update.audio_start_time,
+                                        audio_end_time: update.audio_end_time,
+                                        duration: update.duration,
+                                        display_time: update.timestamp,
+                                        confidence: update.confidence,
+                                        sequence_id,
+                                    })
+                                    .await;
+                            } else {
+                                stats.empty += 1;
                             }
-                            Err(TranscriptionError::AudioTooShort { .. }) => {
-                                stats.too_short += 1;
-                            }
-                            Err(TranscriptionError::ModelNotLoaded) => {
-                                stats.record_failure(WorkerFailureCategory::ModelNotLoaded);
-                            }
-                            Err(error @ TranscriptionError::EngineFailed(_)) => {
-                                stats.record_failure(WorkerFailureCategory::EngineFailed);
-                                warn!("Transcription engine failed: {}", error);
-                                let _ =
-                                    app_clone.emit("transcription-warning", error.to_string());
-                            }
-                            Err(error @ TranscriptionError::UnsupportedLanguage(_)) => {
-                                stats.record_failure(WorkerFailureCategory::UnsupportedLanguage);
-                                let _ =
-                                    app_clone.emit("transcription-warning", error.to_string());
-                            }
+                        }
+                        Err(TranscriptionError::AudioTooShort { .. }) => {
+                            stats.too_short += 1;
+                        }
+                        Err(error @ TranscriptionError::ModelNotLoaded) => {
+                            stats.record_failure(WorkerFailureCategory::ModelNotLoaded);
+                            emit_transcription_failure(&app_clone, &error);
+                        }
+                        Err(error @ TranscriptionError::UnsupportedLanguage(_)) => {
+                            stats.record_failure(WorkerFailureCategory::UnsupportedLanguage);
+                            emit_transcription_failure(&app_clone, &error);
+                        }
+                        Err(error) => {
+                            stats.record_failure(WorkerFailureCategory::EngineFailed);
+                            emit_transcription_failure(&app_clone, &error);
                         }
                     }
 
@@ -342,11 +377,15 @@ pub fn start_transcription_task<R: Runtime>(
                 }
 
                 emit_worker_log_snapshot(stats.snapshot_and_reset(), true);
-            }));
+            });
         }
 
         let mut receiver = transcription_receiver;
-        while let Some(chunk) = receiver.recv().await {
+        while let Some(chunk) = tokio::select! {
+            biased;
+            _ = worker_cancel.cancelled() => None,
+            chunk = receiver.recv() => chunk,
+        } {
             chunks_queued.fetch_add(1, Ordering::SeqCst);
             if work_sender.send(chunk).is_err() {
                 error!("Failed to send transcription chunk to worker");
@@ -361,14 +400,17 @@ pub fn start_transcription_task<R: Runtime>(
             "message": format!("{} chunks queued for processing - waiting for completion", total_chunks_queued)
         }));
 
-        for handle in worker_handles {
-            if handle.await.is_err() {
+        while let Some(result) = workers.join_next().await {
+            if result.is_err() {
                 error!("Transcription worker panicked");
             }
         }
 
         const MAX_VERIFICATION_ATTEMPTS: u32 = 10;
         for _ in 0..MAX_VERIFICATION_ATTEMPTS {
+            if worker_cancel.is_cancelled() {
+                break;
+            }
             if chunks_queued.load(Ordering::SeqCst) == chunks_completed.load(Ordering::SeqCst) {
                 break;
             }
@@ -397,18 +439,39 @@ pub fn start_transcription_task<R: Runtime>(
             "Transcription worker task completed queued={} completed={}",
             final_queued, final_completed
         );
-    })
+    });
+    TranscriptionTask {
+        adapter,
+        worker,
+        cancel,
+    }
 }
 
-/// Transcribe audio chunk using the appropriate provider (Whisper, Parakeet, or trait-based)
-/// Returns: (text, confidence Option, is_partial)
-async fn transcribe_chunk_with_provider<R: Runtime>(
-    engine: &TranscriptionEngine,
+fn emit_transcription_failure<R: Runtime>(app: &AppHandle<R>, error: &TranscriptionError) {
+    let message = error.to_string();
+    let _ = app.emit("transcription-warning", &message);
+    let _ = app.emit(
+        "transcription-error",
+        serde_json::json!({
+            "error": message,
+            "userMessage": format!("Transcription failed: {message}"),
+            "actionable": false,
+            "phase": "active"
+        }),
+    );
+}
+
+async fn transcribe_chunk(
+    adapter: &dyn TranscriptionProvider,
     chunk: AudioChunk,
-    app: &AppHandle<R>,
-) -> std::result::Result<(String, Option<f32>, bool), TranscriptionError> {
-    let speech_samples = if chunk.sample_rate != 16000 {
-        crate::audio::audio_processing::resample_audio(&chunk.data, chunk.sample_rate, 16000)
+    language: Option<String>,
+) -> Result<TranscriptResult, TranscriptionError> {
+    let speech_samples = if chunk.sample_rate != TRANSCRIPTION_SAMPLE_RATE {
+        crate::audio::audio_processing::resample_audio(
+            &chunk.data,
+            chunk.sample_rate,
+            TRANSCRIPTION_SAMPLE_RATE,
+        )
     } else {
         chunk.data
     };
@@ -420,72 +483,7 @@ async fn transcribe_chunk_with_provider<R: Runtime>(
         });
     }
 
-    match engine {
-        TranscriptionEngine::Whisper(whisper_engine) => {
-            let language = crate::get_language_preference_internal();
-            match whisper_engine
-                .transcribe_audio_with_confidence(speech_samples, language)
-                .await
-            {
-                Ok((text, confidence, is_partial)) => {
-                    Ok((text.trim().to_string(), Some(confidence), is_partial))
-                }
-                Err(error) => {
-                    let transcription_error = TranscriptionError::EngineFailed(error.to_string());
-                    let _ = app.emit(
-                        "transcription-error",
-                        &serde_json::json!({
-                            "error": transcription_error.to_string(),
-                            "userMessage": format!("Transcription failed: {}", transcription_error),
-                            "actionable": false,
-                            "phase": "active"
-                        }),
-                    );
-                    Err(transcription_error)
-                }
-            }
-        }
-        TranscriptionEngine::Parakeet(parakeet_engine) => {
-            match parakeet_engine.transcribe_audio(speech_samples).await {
-                Ok(text) => Ok((text.trim().to_string(), None, false)),
-                Err(error) => {
-                    let transcription_error = TranscriptionError::EngineFailed(error.to_string());
-                    let _ = app.emit(
-                        "transcription-error",
-                        &serde_json::json!({
-                            "error": transcription_error.to_string(),
-                            "userMessage": format!("Transcription failed: {}", transcription_error),
-                            "actionable": false,
-                            "phase": "active"
-                        }),
-                    );
-                    Err(transcription_error)
-                }
-            }
-        }
-        TranscriptionEngine::Provider(provider) => {
-            let language = crate::get_language_preference_internal();
-            match provider.transcribe(speech_samples, language).await {
-                Ok(result) => Ok((
-                    result.text.trim().to_string(),
-                    result.confidence,
-                    result.is_partial,
-                )),
-                Err(error) => {
-                    let _ = app.emit(
-                        "transcription-error",
-                        &serde_json::json!({
-                            "error": error.to_string(),
-                            "userMessage": format!("Transcription failed: {}", error),
-                            "actionable": false,
-                            "phase": "active"
-                        }),
-                    );
-                    Err(error)
-                }
-            }
-        }
-    }
+    adapter.transcribe(speech_samples, language).await
 }
 
 /// Format current timestamp (wall-clock time)
@@ -509,55 +507,74 @@ fn format_recording_time(seconds: f64) -> String {
     let secs = total_seconds % 60;
 
     format!("[{:02}:{:02}]", minutes, secs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keeps_short_acknowledgements() {
+        assert!(should_emit_transcript("Yes"));
+        assert!(should_emit_transcript("ok"));
+        assert!(should_emit_transcript("好"));
     }
 
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-
-        #[test]
-        fn keeps_short_acknowledgements() {
-            assert!(should_emit_transcript("Yes"));
-            assert!(should_emit_transcript("ok"));
-        }
-
-        #[test]
-        fn drops_empty_and_whitespace_only() {
-            assert!(!should_emit_transcript(""));
-            assert!(!should_emit_transcript("   "));
-        }
-
-        #[test]
-        fn logging_worker_sampling_and_diagnostics_are_bounded() {
-            for accepted_count in [1, 2, 3, 4, 5, 25, 50] {
-                assert!(should_log_transcript_snippet(accepted_count));
-            }
-            for accepted_count in [6, 24, 26, 49] {
-                assert!(!should_log_transcript_snippet(accepted_count));
-            }
-
-            let mut stats = WorkerLogStats::default();
-            for category in [
-                WorkerFailureCategory::ModelNotLoaded,
-                WorkerFailureCategory::EngineFailed,
-                WorkerFailureCategory::UnsupportedLanguage,
-                WorkerFailureCategory::SpeechDetectedEmit,
-                WorkerFailureCategory::TranscriptUpdateEmit,
-            ] {
-                stats.record_failure(category);
-            }
-            let snapshot = stats.snapshot_and_reset();
-            assert_eq!(snapshot.failed, 5);
-            assert_eq!(snapshot.model_not_loaded_failures, 1);
-            assert_eq!(snapshot.engine_failures, 1);
-            assert_eq!(snapshot.unsupported_language_failures, 1);
-            assert_eq!(snapshot.speech_detected_emit_failures, 1);
-            assert_eq!(snapshot.transcript_update_emit_failures, 1);
-            assert_eq!(stats.failed, 0);
-            assert_eq!(stats.model_not_loaded_failures, 0);
-            assert_eq!(stats.engine_failures, 0);
-            assert_eq!(stats.unsupported_language_failures, 0);
-            assert_eq!(stats.speech_detected_emit_failures, 0);
-            assert_eq!(stats.transcript_update_emit_failures, 0);
-        }
+    #[test]
+    fn drops_empty_and_whitespace_only() {
+        assert!(!should_emit_transcript(""));
+        assert!(!should_emit_transcript("   "));
     }
+
+    #[test]
+    fn diagnostic_counts_are_reset_after_each_snapshot() {
+        let mut stats = WorkerLogStats::default();
+        for category in [
+            WorkerFailureCategory::ModelNotLoaded,
+            WorkerFailureCategory::EngineFailed,
+            WorkerFailureCategory::UnsupportedLanguage,
+            WorkerFailureCategory::SpeechDetectedEmit,
+            WorkerFailureCategory::TranscriptUpdateEmit,
+        ] {
+            stats.record_failure(category);
+        }
+        let snapshot = stats.snapshot_and_reset();
+        assert_eq!(snapshot.failed, 5);
+        assert_eq!(snapshot.model_not_loaded_failures, 1);
+        assert_eq!(snapshot.engine_failures, 1);
+        assert_eq!(snapshot.unsupported_language_failures, 1);
+        assert_eq!(snapshot.speech_detected_emit_failures, 1);
+        assert_eq!(snapshot.transcript_update_emit_failures, 1);
+        assert_eq!(stats.failed, 0);
+        assert_eq!(stats.model_not_loaded_failures, 0);
+        assert_eq!(stats.engine_failures, 0);
+        assert_eq!(stats.unsupported_language_failures, 0);
+        assert_eq!(stats.speech_detected_emit_failures, 0);
+        assert_eq!(stats.transcript_update_emit_failures, 0);
+    }
+
+    #[tokio::test]
+    async fn drain_cancels_and_joins_the_worker_on_timeout() {
+        let cancel = CancellationToken::new();
+        let worker_cancel = cancel.clone();
+        let (finished, mut completed) = tokio::sync::oneshot::channel();
+        let worker = tokio::spawn(async move {
+            worker_cancel.cancelled().await;
+            finished.send(()).unwrap();
+        });
+        let adapter = crate::audio::transcription::groq_provider::GroqProvider::new(
+            "fixture-model".into(),
+            "fixture-key",
+        )
+        .unwrap();
+        let mut task = TranscriptionTask {
+            adapter: Arc::new(adapter),
+            worker,
+            cancel,
+        };
+
+        assert!(task.drain(Duration::from_millis(5)).await.is_err());
+        assert!(task.worker.is_finished());
+        assert_eq!(completed.try_recv(), Ok(()));
+    }
+}

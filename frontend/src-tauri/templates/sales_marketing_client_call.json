@@ -1,6 +1,6 @@
 {
-      "name": "Client / Sales Meeting",
-      "description": "Capture client goals, deliverables, and next steps.",
+      "name": "客户 / 销售会议",
+      "description": "记录客户目标、交付物与下一步行动。",
       "sections": [
         {
           "title": "Meeting Metadata",

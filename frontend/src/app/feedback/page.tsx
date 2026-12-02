@@ -7,18 +7,18 @@ import { toast } from 'sonner';
 
 const cards = [
   {
-    title: 'Report a bug or suggest a feature',
-    description: 'Report a bug or suggest a feature on GitHub. Your feedback helps shape Meetily.',
-    links: [{ label: 'Open GitHub issues', url: 'https://github.com/Zackriya-Solutions/meetily/issues/new/choose' }],
+    title: '报告问题或建议功能',
+    description: '在 GitHub 上反馈问题或提出功能建议，帮助我们改进 Meetily。',
+    links: [{ label: '打开 GitHub 议题', url: 'https://github.com/Zackriya-Solutions/meetily/issues/new/choose' }],
   },
   {
-    title: 'Join us on Discord',
-    description: 'Ask questions, get help, and share ideas with people using and building Meetily.',
-    links: [{ label: 'Join the server', url: 'https://discord.gg/crRymMQBFH' }],
+    title: '加入 Discord 社区',
+    description: '向 Meetily 的用户和开发者提问、获取帮助或分享想法。',
+    links: [{ label: '加入服务器', url: 'https://discord.gg/crRymMQBFH' }],
   },
   {
-    title: 'Find us on socials',
-    description: 'Follow Meetily for product updates and conversations with the community.',
+    title: '在社交平台关注我们',
+    description: '获取 Meetily 的产品动态，参与社区讨论。',
     links: [
       { label: 'X', url: 'https://x.com/meetilyai/', icon: 'x' },
       { label: 'Reddit', url: 'https://www.reddit.com/r/meetily/', icon: 'reddit' },
@@ -27,14 +27,14 @@ const cards = [
     ],
   },
   {
-    title: 'Evaluating Meetily for your team?',
-    description: 'Explore deployment and support options for using Meetily across your organization.',
-    links: [{ label: 'Explore team options', url: 'https://meetily.ai/enterprise?utm_source=open-source' }],
+    title: '为团队评估 Meetily？',
+    description: '了解适用于组织的部署和技术支持方案。',
+    links: [{ label: '查看团队方案', url: 'https://meetily.ai/enterprise?utm_source=open-source' }],
   },
   {
-    title: 'Need more from Meetily?',
-    description: 'Get speaker identification, automatic meeting detection, and API, CLI, and MCP access with Meetily PRO.',
-    links: [{ label: 'Explore PRO', url: 'https://meetily.ai/pro?utm_source=open-source' }],
+    title: '需要更多功能？',
+    description: 'Meetily PRO 提供说话人识别、自动检测会议，以及 API、CLI 和 MCP 访问。',
+    links: [{ label: '了解 PRO', url: 'https://meetily.ai/pro?utm_source=open-source' }],
   },
 ];
 
@@ -43,7 +43,7 @@ async function openExternalLink(url: string) {
     await invoke('open_external_url', { url });
   } catch (error) {
     console.error('Failed to open feedback link:', error);
-    toast.error('Could not open this link. Please check your default browser and try again.');
+    toast.error('无法打开此链接。请检查默认浏览器后重试。');
   }
 }
 
@@ -59,9 +59,9 @@ export default function FeedbackPage() {
           className="flex items-center gap-2 rounded text-gray-600 transition-colors hover:text-gray-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-2"
         >
           <ArrowLeft aria-hidden="true" className="h-4 w-4" />
-          Back
+          返回
         </button>
-        <h1 className="mt-6 mb-8 text-2xl font-medium text-gray-900">Send Feedback</h1>
+        <h1 className="mt-6 mb-8 text-2xl font-medium text-gray-900">发送反馈</h1>
 
         <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,300px),1fr))] gap-5">
           {cards.map(card => (

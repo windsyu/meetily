@@ -3,11 +3,11 @@
 <plist version="1.0">
 <dict>
     <key>NSMicrophoneUsageDescription</key>
-    <string>This application needs access to your microphone to record meeting audio.</string>
+    <string>Meetily 需要访问麦克风来录制会议语音。</string>
     <key>NSScreenCaptureUsageDescription</key>
-    <string>This application needs screen recording permission to capture system audio during meetings.</string>
+    <string>Meetily 需要屏幕录制权限来捕获会议中的系统音频。</string>
     <key>NSAudioCaptureUsageDescription</key>
-    <string>This application needs permission to capture system audio output for meeting transcription and recording.</string>
+    <string>Meetily 需要捕获系统音频的权限，以录制和转录会议。</string>
     <key>com.apple.security.device.audio-input</key>
     <true/>
 </dict>

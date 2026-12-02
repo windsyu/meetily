@@ -15,11 +15,11 @@ import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs';
 
 // Tabs configuration (constant)
 const TABS = [
-  { value: 'general', label: 'General', icon: Settings2 },
-  { value: 'recording', label: 'Recordings', icon: Mic },
-  { value: 'Transcriptionmodels', label: 'Transcription', icon: DatabaseIcon },
-  { value: 'summaryModels', label: 'Summary', icon: SparkleIcon },
-  { value: 'beta', label: 'Beta', icon: FlaskConical }
+  { value: 'general', label: '通用', icon: Settings2 },
+  { value: 'recording', label: '录制', icon: Mic },
+  { value: 'Transcriptionmodels', label: '转录', icon: DatabaseIcon },
+  { value: 'summaryModels', label: '摘要', icon: SparkleIcon },
+  { value: 'beta', label: '测试版', icon: FlaskConical }
 ] as const;
 
 export default function SettingsPage() {
@@ -37,11 +37,9 @@ export default function SettingsPage() {
       try {
         const config = await invoke('api_get_transcript_config') as any;
         if (config) {
-          console.log('Loaded saved transcript config:', config);
           setTranscriptModelConfig({
             provider: config.provider || 'localWhisper',
             model: config.model || 'large-v3',
-            apiKey: config.apiKey || null
           });
         }
       } catch (error) {
@@ -73,9 +71,9 @@ export default function SettingsPage() {
               className="flex items-center gap-2 text-gray-600 hover:text-gray-900 transition-colors"
             >
               <ArrowLeft className="w-5 h-5" />
-              <span>Back</span>
+              <span>返回</span>
             </button>
-            <h1 className="text-3xl font-bold">Settings</h1>
+            <h1 className="text-3xl font-bold">设置</h1>
           </div>
         </div>
       </div>

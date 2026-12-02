@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 
 import {
+  checkLocalRecordingModel,
   getProviderCommands,
   hasDownloadingModel,
 } from '../../src/lib/transcription-model-readiness';
@@ -24,6 +25,20 @@ describe('transcription model readiness', () => {
 
   test('does not silently treat an unsupported provider as Parakeet', () => {
     expect(getProviderCommands('deepgram')).toBeNull();
+    expect(getProviderCommands('constructor')).toBeNull();
+  });
+
+  test('allows Groq readiness to be checked by the native recording command', async () => {
+    const invokeLocal = async () => {
+      throw new Error('A cloud provider should not require a local model');
+    };
+    expect(await checkLocalRecordingModel('groq', invokeLocal)).toBeTrue();
+    expect(await checkLocalRecordingModel(null, invokeLocal)).toBeTrue();
+  });
+
+  test('reports when the selected local model provider has no available models', async () => {
+    const invokeLocal = async (command: string) => command === 'parakeet_init';
+    expect(await checkLocalRecordingModel('parakeet', invokeLocal)).toBeFalse();
   });
 
   test('recognizes only active downloads', () => {

@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 /// Stored as JSON in the database and used for connecting to any OpenAI-compatible API server
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CustomOpenAIConfig {
-    /// Base URL of the OpenAI-compatible API endpoint (e.g., "http://localhost:8000/v1")
+    /// Base API URL or full Responses or Chat Completions URL
     pub endpoint: String,
     /// API key for authentication (optional if server doesn't require it)
     #[serde(rename = "apiKey")]

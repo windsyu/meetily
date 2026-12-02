@@ -1,6 +1,6 @@
  {
-      "name": "Psychiatric Session Note (SOAP + AI Hybrid)",
-      "description": "AI-assisted psychiatric progress note template based on SOAP, with clinical metadata and AI summary.",
+      "name": "精神科就诊记录（SOAP + AI 混合）",
+      "description": "基于 SOAP 的 AI 辅助精神科进展记录模板，含临床元数据与 AI 摘要。",
       "sections": [
         {
           "title": "Session Metadata",

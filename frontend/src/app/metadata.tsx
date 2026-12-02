@@ -2,5 +2,5 @@ import { Metadata } from 'next';
 
 export const metadata: Metadata = {
   title: 'Meetily',
-  description: 'AI-powered meeting assistant',
+  description: 'AI 智能会议助手',
 };

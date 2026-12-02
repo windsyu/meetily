@@ -1,30 +1,85 @@
 use crate::api::TranscriptSegment;
+use crate::config::{DEFAULT_PARAKEET_MODEL, DEFAULT_WHISPER_MODEL};
 use anyhow::Result;
 use log::{debug, info};
 use once_cell::sync::Lazy;
+use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
+use tauri::{AppHandle, Manager, Runtime};
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 use uuid::Uuid;
 
 static ENGINE_LIFECYCLE_LOCK: Lazy<Arc<AsyncMutex<()>>> =
     Lazy::new(|| Arc::new(AsyncMutex::new(())));
 
-pub(crate) async fn acquire_engine_lifecycle_lock() -> OwnedMutexGuard<()> {
-    ENGINE_LIFECYCLE_LOCK.clone().lock_owned().await
+pub(crate) fn acquire_engine_lifecycle_lock() -> Result<OwnedMutexGuard<()>, String> {
+    ENGINE_LIFECYCLE_LOCK
+        .clone()
+        .try_lock_owned()
+        .map_err(|_| "Speech recognition is busy. Wait for the current operation to finish.".into())
 }
 
-/// Unload the transcription engine after a batch job (import or retranscription).
-/// Skips unloading if a live recording is currently in progress, since recording
-/// uses the same global engine instances.
-pub(crate) async fn unload_engine_after_batch(use_parakeet: bool) {
-    let _engine_lifecycle_guard = acquire_engine_lifecycle_lock().await;
+pub(crate) async fn lock_local_model_change() -> Result<OwnedMutexGuard<()>, String> {
+    let guard = acquire_engine_lifecycle_lock()?;
+    if super::recording_commands::is_recording().await {
+        return Err("Finish the current recording before using or changing local models".into());
+    }
+    Ok(guard)
+}
 
-    if crate::audio::recording_commands::is_recording().await {
-        log::info!("Skipping model unload after batch: recording in progress");
-        return;
+pub(crate) async fn run_local_batch<T>(
+    use_parakeet: bool,
+    batch: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    let _engine_lifecycle_guard = lock_local_model_change()
+        .await
+        .map_err(anyhow::Error::msg)?;
+    let result = batch.await;
+    unload_engine_after_batch(use_parakeet).await;
+    result
+}
+
+pub(crate) async fn select_local_batch_model<R: Runtime>(
+    app: &AppHandle<R>,
+    requested_model: Option<&str>,
+    use_parakeet: bool,
+) -> Result<String> {
+    if let Some(model) = requested_model {
+        return Ok(model.to_string());
     }
 
+    let state = app
+        .try_state::<crate::state::AppState>()
+        .ok_or_else(|| anyhow::anyhow!("App state not available"))?;
+    configured_local_batch_model(state.db_manager.pool(), use_parakeet).await
+}
+
+async fn configured_local_batch_model(
+    pool: &sqlx::SqlitePool,
+    use_parakeet: bool,
+) -> Result<String> {
+    let configured: Option<(String, String)> =
+        sqlx::query_as("SELECT provider, model FROM transcript_settings WHERE id = '1'")
+            .fetch_optional(pool)
+            .await?;
+    let default = if use_parakeet {
+        DEFAULT_PARAKEET_MODEL
+    } else {
+        DEFAULT_WHISPER_MODEL
+    };
+    Ok(match configured {
+        Some((provider, model))
+            if (use_parakeet && provider == "parakeet")
+                || (!use_parakeet && matches!(provider.as_str(), "localWhisper" | "whisper")) =>
+        {
+            model
+        }
+        _ => default.to_string(),
+    })
+}
+
+async fn unload_engine_after_batch(use_parakeet: bool) {
     if use_parakeet {
         use crate::parakeet_engine::commands::PARAKEET_ENGINE;
         let engine = {
@@ -48,7 +103,9 @@ pub(crate) async fn unload_engine_after_batch(use_parakeet: bool) {
 
 /// Create transcript segments from transcription results.
 /// Each tuple is (text, start_ms, end_ms) from VAD timestamps.
-pub(crate) fn create_transcript_segments(transcripts: &[(String, f64, f64)]) -> Vec<TranscriptSegment> {
+pub(crate) fn create_transcript_segments(
+    transcripts: &[(String, f64, f64)],
+) -> Vec<TranscriptSegment> {
     transcripts
         .iter()
         .map(|(text, start_ms, end_ms)| {
@@ -126,8 +183,8 @@ pub(crate) fn split_segment_at_silence(
         return vec![segment.clone()];
     }
 
-    let ms_per_sample = (segment.end_timestamp_ms - segment.start_timestamp_ms)
-        / segment.samples.len() as f64;
+    let ms_per_sample =
+        (segment.end_timestamp_ms - segment.start_timestamp_ms) / segment.samples.len() as f64;
     let mut result = Vec::new();
     let mut pos = 0usize;
 
@@ -216,21 +273,54 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn test_engine_lifecycle_lock_serializes_acquirers() {
-        let guard = acquire_engine_lifecycle_lock().await;
-        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
-        let (acquired_tx, mut acquired_rx) = tokio::sync::oneshot::channel();
-        let waiter = tokio::spawn(async {
-            started_tx.send(()).unwrap();
-            let _guard = acquire_engine_lifecycle_lock().await;
-            acquired_tx.send(()).unwrap();
-        });
+    async fn local_batch_cannot_replace_the_engine_during_recording_startup() {
+        let startup = acquire_engine_lifecycle_lock().unwrap();
+        let batch = run_local_batch(false, async { panic!("Batch must not start") }).await;
+        assert!(matches!(batch, Err::<(), _>(_)));
+        drop(startup);
+        assert!(acquire_engine_lifecycle_lock().is_ok());
+    }
 
-        started_rx.await.unwrap();
-        assert!(acquired_rx.try_recv().is_err());
-        drop(guard);
+    #[tokio::test]
+    async fn local_batch_ignores_cloud_model_ids_and_respects_local_defaults() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::raw_sql(include_str!(
+            "../../migrations/20250916100000_initial_schema.sql"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
 
-        acquired_rx.await.unwrap();
-        waiter.await.unwrap();
+        crate::database::repositories::setting::SettingsRepository::save_transcript_config(
+            &pool,
+            "groq",
+            "whisper-large-v3",
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            configured_local_batch_model(&pool, false).await.unwrap(),
+            crate::config::DEFAULT_WHISPER_MODEL
+        );
+        assert_eq!(
+            configured_local_batch_model(&pool, true).await.unwrap(),
+            crate::config::DEFAULT_PARAKEET_MODEL
+        );
+
+        crate::database::repositories::setting::SettingsRepository::save_transcript_config(
+            &pool,
+            "parakeet",
+            "a-selected-local-model",
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            configured_local_batch_model(&pool, true).await.unwrap(),
+            "a-selected-local-model"
+        );
     }
 }

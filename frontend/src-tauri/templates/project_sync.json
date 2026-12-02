@@ -1,6 +1,6 @@
 {
-  "name": "Project Sync / Status Update",
-  "description": "Weekly or bi-weekly project status meeting focusing on milestones and risks.",
+  "name": "项目同步 / 状态更新",
+  "description": "每周或双周的项目状态会议，聚焦里程碑与风险。",
   "sections": [
     {
       "title": "Meeting Date & Time",

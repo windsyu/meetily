@@ -9,6 +9,7 @@ import Analytics from '@/lib/analytics';
 import { showRecordingNotification } from '@/lib/recordingNotification';
 import {
   getProviderCommands,
+  checkLocalRecordingModel,
   hasDownloadingModel,
   type ModelWithStatus,
 } from '@/lib/transcription-model-readiness';
@@ -68,29 +69,20 @@ export function useRecordingStart(
     return `Meeting ${day}_${month}_${year}_${hours}_${minutes}_${seconds}`;
   }, []);
 
-  const getTranscriptionProvider = useCallback(async (): Promise<string> => {
+  const getTranscriptionProvider = useCallback(async (): Promise<string | null> => {
     try {
       const config = await invoke<TranscriptConfig | null>('api_get_transcript_config');
-      return config?.provider || 'parakeet';
+      return config?.provider ?? 'parakeet';
     } catch (error) {
       console.error('Failed to load transcription provider:', error);
-      return 'parakeet';
+      return null;
     }
   }, []);
 
-  // Check the selected local transcription provider, not a hardcoded engine.
   const checkTranscriptionModelReady = useCallback(async (): Promise<boolean> => {
     try {
       const provider = await getTranscriptionProvider();
-      const commands = getProviderCommands(provider);
-
-      if (commands) {
-        await invoke(commands.initialize);
-        return await invoke<boolean>(commands.hasAvailableModels);
-      }
-
-      console.error(`Unsupported transcription provider: ${provider}`);
-      return false;
+      return await checkLocalRecordingModel(provider, invoke);
     } catch (error) {
       console.error('Failed to check transcription model status:', error);
       return false;
@@ -101,7 +93,7 @@ export function useRecordingStart(
   const checkIfModelDownloading = useCallback(async (): Promise<boolean> => {
     try {
       const provider = await getTranscriptionProvider();
-      const commands = getProviderCommands(provider);
+      const commands = provider === null ? null : getProviderCommands(provider);
       if (!commands) return false;
 
       const models = await invoke<ModelWithStatus[]>(commands.getAvailableModels);
@@ -130,14 +122,14 @@ export function useRecordingStart(
       if (!modelReady) {
         const isDownloading = await checkIfModelDownloading();
         if (isDownloading) {
-          toast.info('Model download in progress', {
-            description: 'Please wait for the transcription model to finish downloading before recording.',
+          toast.info('正在下载模型', {
+            description: '请等待转录模型下载完成后再录音。',
             duration: 5000,
           });
           Analytics.trackButtonClick('start_recording_blocked_downloading', 'home_page');
         } else {
-          toast.error('Transcription model not ready', {
-            description: 'Please download a transcription model before recording.',
+          toast.error('转录模型尚未就绪', {
+            description: '请先下载转录模型，再开始录音。',
             duration: 5000,
           });
           showModal?.('modelSelector', 'Transcription model setup required');
@@ -191,7 +183,7 @@ export function useRecordingStart(
 
       const isRuntimeError = isTranscriptionRuntimeStartError(error);
       if (errorMsg.includes('Recording start timed out')) {
-        toast.error('Recording start timed out — please try again');
+        toast.error('启动录音超时，请重试。');
       }
 
       setStatus(RecordingStatus.ERROR, isRuntimeError
@@ -222,14 +214,14 @@ export function useRecordingStart(
           if (!modelReady) {
             const isDownloading = await checkIfModelDownloading();
             if (isDownloading) {
-              toast.info('Model download in progress', {
-                description: 'Please wait for the transcription model to finish downloading before recording.',
+              toast.info('正在下载模型', {
+                description: '请等待转录模型下载完成后再录音。',
                 duration: 5000,
               });
               Analytics.trackButtonClick('start_recording_blocked_downloading', 'sidebar_auto');
             } else {
-              toast.error('Transcription model not ready', {
-                description: 'Please download a transcription model before recording.',
+              toast.error('转录模型尚未就绪', {
+                description: '请先下载转录模型，再开始录音。',
                 duration: 5000,
               });
               showModal?.('modelSelector', 'Transcription model setup required');
@@ -278,7 +270,7 @@ export function useRecordingStart(
                 ? TRANSCRIPTION_RUNTIME_USER_MESSAGE
                 : errorMsg);
               if (!isRuntimeError) {
-                alert(`Failed to start recording.\n\n${errorMsg}`);
+                alert(`无法开始录音。\n\n${errorMsg}`);
               }
             }
             Analytics.trackButtonClick('start_recording_error', 'sidebar_auto');
@@ -321,14 +313,14 @@ export function useRecordingStart(
       if (!modelReady) {
         const isDownloading = await checkIfModelDownloading();
         if (isDownloading) {
-          toast.info('Model download in progress', {
-            description: 'Please wait for the transcription model to finish downloading before recording.',
+          toast.info('正在下载模型', {
+            description: '请等待转录模型下载完成后再录音。',
             duration: 5000,
           });
           Analytics.trackButtonClick('start_recording_blocked_downloading', 'sidebar_direct');
         } else {
-          toast.error('Transcription model not ready', {
-            description: 'Please download a transcription model before recording.',
+          toast.error('转录模型尚未就绪', {
+            description: '请先下载转录模型，再开始录音。',
             duration: 5000,
           });
           showModal?.('modelSelector', 'Transcription model setup required');
@@ -376,7 +368,7 @@ export function useRecordingStart(
             ? TRANSCRIPTION_RUNTIME_USER_MESSAGE
             : errorMsg);
           if (!isRuntimeError) {
-            alert(`Failed to start recording.\n\n${errorMsg}`);
+            alert(`无法开始录音。\n\n${errorMsg}`);
           }
         }
         Analytics.trackButtonClick('start_recording_error', 'sidebar_direct');

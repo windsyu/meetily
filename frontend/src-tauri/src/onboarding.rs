@@ -209,7 +209,14 @@ pub async fn complete_onboarding<R: Runtime>(
 
     status.completed = true;
     status.current_step = 4; // Max step (4 on macOS with permissions, 3 on other platforms)
-    status.model_status.parakeet = "downloaded".to_string();
+    let parakeet_available = crate::parakeet_engine::commands::parakeet_has_available_models()
+        .await
+        .unwrap_or(false);
+    status.model_status.parakeet = if parakeet_available {
+        "downloaded".to_string()
+    } else {
+        "not_downloaded".to_string()
+    };
     status.model_status.summary = "downloaded".to_string();
     status.model_status.selected_summary_model = Some(model.clone());
 

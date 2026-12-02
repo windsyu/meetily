@@ -1,443 +1,398 @@
-// audio/transcription/engine.rs
-//
-// TranscriptionEngine enum and model initialization/validation logic.
-
-use super::provider::TranscriptionProvider;
-use log::{info, warn};
+use super::groq_provider::{GroqProvider, GROQ_PROVIDER};
+use super::parakeet_provider::ParakeetProvider;
+use super::provider::{TranscriptionError, TranscriptionProvider};
+use super::whisper_provider::WhisperProvider;
+use crate::api::api::TranscriptConfig;
+use crate::database::models::TranscriptSetting;
+use crate::database::repositories::setting::SettingsRepository;
+use crate::state::AppState;
+use crate::{parakeet_engine, whisper_engine};
+use sqlx::SqlitePool;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use tauri::{AppHandle, Manager, Runtime};
 
-// ============================================================================
-// TRANSCRIPTION ENGINE ENUM
-// ============================================================================
+const WHISPER_PROVIDER: &str = "localWhisper";
+const PARAKEET_PROVIDER: &str = "parakeet";
 
-// Transcription engine abstraction to support multiple providers
-pub enum TranscriptionEngine {
-    Whisper(Arc<crate::whisper_engine::WhisperEngine>),  // Direct access (backward compat)
-    Parakeet(Arc<crate::parakeet_engine::ParakeetEngine>), // Direct access (backward compat)
-    Provider(Arc<dyn TranscriptionProvider>),  // Trait-based (preferred for new code)
+type Adapter = Arc<dyn TranscriptionProvider>;
+type Preparation = Pin<Box<dyn Future<Output = Result<Adapter, TranscriptionError>> + Send>>;
+
+struct CredentialColumn {
+    name: &'static str,
+    read: fn(&TranscriptSetting) -> Option<&str>,
 }
 
-impl TranscriptionEngine {
-    /// Check if the engine has a model loaded
-    pub async fn is_model_loaded(&self) -> bool {
-        match self {
-            Self::Whisper(engine) => engine.is_model_loaded().await,
-            Self::Parakeet(engine) => engine.is_model_loaded().await,
-            Self::Provider(provider) => provider.is_model_loaded().await,
-        }
-    }
-
-    /// Get the current model name
-    pub async fn get_current_model(&self) -> Option<String> {
-        match self {
-            Self::Whisper(engine) => engine.get_current_model().await,
-            Self::Parakeet(engine) => engine.get_current_model().await,
-            Self::Provider(provider) => provider.get_current_model().await,
-        }
-    }
-
-    /// Get the provider name for logging
-    pub fn provider_name(&self) -> &str {
-        match self {
-            Self::Whisper(_) => "Whisper (direct)",
-            Self::Parakeet(_) => "Parakeet (direct)",
-            Self::Provider(provider) => provider.provider_name(),
-        }
-    }
+pub(crate) struct ProviderRegistration {
+    id: &'static str,
+    credential: Option<CredentialColumn>,
+    prepare: fn(Option<String>, Option<String>) -> Preparation,
 }
 
-// ============================================================================
-// MODEL VALIDATION AND INITIALIZATION
-// ============================================================================
+impl ProviderRegistration {
+    pub(crate) fn credential_column(&self) -> Option<&'static str> {
+        self.credential.as_ref().map(|column| column.name)
+    }
 
-/// Validate that transcription models (Whisper or Parakeet) are ready before starting recording
-pub async fn validate_transcription_model_ready<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
-    // Check transcript configuration to determine which engine to validate
-    let config = match crate::api::api::api_get_transcript_config(
-        app.clone(),
-        app.clone().state(),
-        None,
-    )
-    .await
-    {
-        Ok(Some(config)) => {
-            info!(
-                "📝 Found transcript config - provider: {}, model: {}",
-                config.provider, config.model
-            );
-            config
-        }
-        Ok(None) => {
-            info!("📝 No transcript config found, defaulting to parakeet");
-            crate::api::api::TranscriptConfig {
-                provider: "parakeet".to_string(),
-                model: crate::config::DEFAULT_PARAKEET_MODEL.to_string(),
-                api_key: None,
-            }
-        }
-        Err(e) => {
-            warn!("⚠️ Failed to get transcript config: {}, defaulting to parakeet", e);
-            crate::api::api::TranscriptConfig {
-                provider: "parakeet".to_string(),
-                model: crate::config::DEFAULT_PARAKEET_MODEL.to_string(),
-                api_key: None,
-            }
-        }
-    };
+    pub(crate) fn read_key<'row>(&self, setting: &'row TranscriptSetting) -> Option<&'row str> {
+        (self.credential.as_ref()?.read)(setting)
+    }
 
-    // Validate based on provider
-    match config.provider.as_str() {
-        "localWhisper" => {
-            info!("🔍 Validating Whisper model...");
-            // Ensure whisper engine is initialized first
-            if let Err(init_error) = crate::whisper_engine::commands::whisper_init().await {
-                warn!("❌ Failed to initialize Whisper engine: {}", init_error);
-                return Err(format!(
-                    "Failed to initialize speech recognition: {}",
-                    init_error
-                ));
-            }
-
-            // Call the whisper validation command with config support
-            match crate::whisper_engine::commands::whisper_validate_model_ready_with_config(app).await {
-                Ok(model_name) => {
-                    info!("✅ Whisper model validation successful: {} is ready", model_name);
-                    Ok(())
-                }
-                Err(e) => {
-                    warn!("❌ Whisper model validation failed: {}", e);
-                    Err(e)
-                }
-            }
+    pub(crate) fn validate(
+        &self,
+        model: &str,
+        api_key: Option<&str>,
+    ) -> Result<(), TranscriptionError> {
+        if model.trim().is_empty() {
+            return Err(TranscriptionError::Configuration(
+                "Choose a transcription model in Transcription settings".into(),
+            ));
         }
-        "parakeet" => {
-            info!("🔍 Validating Parakeet model...");
-            // Ensure parakeet engine is initialized first
-            if let Err(init_error) = crate::parakeet_engine::commands::parakeet_init().await {
-                warn!("❌ Failed to initialize Parakeet engine: {}", init_error);
-                return Err(format!(
-                    "Failed to initialize Parakeet speech recognition: {}",
-                    init_error
-                ));
-            }
-
-            // Use the validation command that includes auto-discovery and loading
-            // This matches the Whisper behavior for consistency
-            match crate::parakeet_engine::commands::parakeet_validate_model_ready_with_config(app).await {
-                Ok(model_name) => {
-                    info!("✅ Parakeet model validation successful: {} is ready", model_name);
-                    Ok(())
-                }
-                Err(e) => {
-                    warn!("❌ Parakeet model validation failed: {}", e);
-                    Err(e)
-                }
-            }
+        if self.credential.is_some() && api_key.map_or(true, |key| key.trim().is_empty()) {
+            return Err(TranscriptionError::Configuration(format!(
+                "Enter the API key for {} in Transcription settings",
+                self.id
+            )));
         }
-        other => {
-            warn!("❌ Unsupported transcription provider for local recording: {}", other);
-            Err(format!(
-                "Provider '{}' is not supported for local transcription. Please select 'localWhisper' or 'parakeet'.",
-                other
-            ))
-        }
+        Ok(())
     }
 }
 
-/// Get or initialize the appropriate transcription engine based on provider configuration
-pub async fn get_or_init_transcription_engine<R: Runtime>(
-    app: &AppHandle<R>,
-) -> Result<TranscriptionEngine, String> {
-    // Get provider configuration from API
-    let config = match crate::api::api::api_get_transcript_config(
-        app.clone(),
-        app.clone().state(),
-        None,
-    )
-    .await
-    {
-        Ok(Some(config)) => {
-            info!(
-                "📝 Transcript config - provider: {}, model: {}",
-                config.provider, config.model
-            );
-            config
-        }
-        Ok(None) => {
-            info!("📝 No transcript config found, defaulting to parakeet");
-            crate::api::api::TranscriptConfig {
-                provider: "parakeet".to_string(),
-                model: crate::config::DEFAULT_PARAKEET_MODEL.to_string(),
-                api_key: None,
-            }
-        }
-        Err(e) => {
-            warn!("⚠️ Failed to get transcript config: {}, defaulting to parakeet", e);
-            crate::api::api::TranscriptConfig {
-                provider: "parakeet".to_string(),
-                model: crate::config::DEFAULT_PARAKEET_MODEL.to_string(),
-                api_key: None,
-            }
-        }
-    };
+static REGISTERED_PROVIDERS: &[ProviderRegistration] = &[
+    ProviderRegistration {
+        id: WHISPER_PROVIDER,
+        credential: None,
+        prepare: prepare_whisper,
+    },
+    ProviderRegistration {
+        id: PARAKEET_PROVIDER,
+        credential: None,
+        prepare: prepare_parakeet,
+    },
+    ProviderRegistration {
+        id: GROQ_PROVIDER,
+        credential: Some(CredentialColumn {
+            name: "groqApiKey",
+            read: |setting| setting.groq_api_key.as_deref(),
+        }),
+        prepare: prepare_groq,
+    },
+    #[cfg(test)]
+    tests::FIXTURE_PROVIDER,
+];
 
-    // Initialize the appropriate engine based on provider
-    match config.provider.as_str() {
-        "parakeet" => {
-            info!("🦜 Initializing Parakeet transcription engine");
+pub(crate) fn registered_provider(id: &str) -> Option<&'static ProviderRegistration> {
+    REGISTERED_PROVIDERS
+        .iter()
+        .find(|provider| provider.id == id)
+}
 
-            // Get Parakeet engine
-            let engine = {
-                let guard = crate::parakeet_engine::commands::PARAKEET_ENGINE
-                    .lock()
-                    .unwrap();
-                guard.as_ref().cloned()
-            };
-
-            match engine {
-                Some(engine) => {
-                    // Check if model is loaded
-                    if engine.is_model_loaded().await {
-                        let model_name = engine.get_current_model().await
-                            .unwrap_or_else(|| "unknown".to_string());
-                        info!("✅ Parakeet model '{}' already loaded", model_name);
-                        Ok(TranscriptionEngine::Parakeet(engine))
-                    } else {
-                        Err("Parakeet engine initialized but no model loaded. This should not happen after validation.".to_string())
-                    }
-                }
-                None => {
-                    Err("Parakeet engine not initialized. This should not happen after validation.".to_string())
-                }
-            }
-        }
-        "localWhisper" | _ => {
-            info!("🎤 Initializing Whisper transcription engine");
-            let whisper_engine = get_or_init_whisper(app).await?;
-            Ok(TranscriptionEngine::Whisper(whisper_engine))
-        }
+pub(crate) fn default_transcript_config() -> TranscriptConfig {
+    TranscriptConfig {
+        provider: PARAKEET_PROVIDER.to_string(),
+        model: crate::config::DEFAULT_PARAKEET_MODEL.to_string(),
+        api_key: None,
     }
 }
 
-/// Get or initialize transcription engine using API configuration
-/// Returns Whisper engine if provider is localWhisper, otherwise returns error for non-Whisper providers
-pub async fn get_or_init_whisper<R: Runtime>(
-    app: &AppHandle<R>,
-) -> Result<Arc<crate::whisper_engine::WhisperEngine>, String> {
-    // Check if engine already exists and has a model loaded
-    let existing_engine = {
-        let engine_guard = crate::whisper_engine::commands::WHISPER_ENGINE
-            .lock()
-            .unwrap();
-        engine_guard.as_ref().cloned()
-    };
+pub(crate) async fn load_transcript_config(
+    pool: &SqlitePool,
+) -> Result<Option<TranscriptConfig>, sqlx::Error> {
+    let setting = SettingsRepository::get_transcript_config(pool).await?;
+    Ok(setting.map(|setting| {
+        let api_key = registered_provider(&setting.provider)
+            .and_then(|provider| provider.read_key(&setting))
+            .map(str::to_owned);
+        TranscriptConfig {
+            provider: setting.provider,
+            model: setting.model,
+            api_key,
+        }
+    }))
+}
 
-    if let Some(engine) = existing_engine {
-        // Check if a model is already loaded
-        if engine.is_model_loaded().await {
-            let current_model = engine
-                .get_current_model()
-                .await
-                .unwrap_or_else(|| "unknown".to_string());
-
-            // NEW: Check if loaded model matches saved config
-            let configured_model = match crate::api::api::api_get_transcript_config(
-                app.clone(),
-                app.clone().state(),
-                None,
-            )
+pub(crate) async fn store_transcript_config(
+    pool: &SqlitePool,
+    provider: &str,
+    model: &str,
+    api_key: Option<&str>,
+) -> Result<(), String> {
+    let provider = provider.trim();
+    let model = model.trim();
+    let registration = require_registered_provider(provider).map_err(|error| error.to_string())?;
+    let api_key = api_key.map(str::trim).filter(|key| !key.is_empty());
+    let credential_column = registration.credential_column();
+    let stored_setting = if credential_column.is_some() && api_key.is_none() {
+        SettingsRepository::get_transcript_config(pool)
             .await
-            {
-                Ok(Some(config)) => {
-                    info!(
-                        "📝 Saved transcript config - provider: {}, model: {}",
-                        config.provider, config.model
-                    );
-                    if config.provider == "localWhisper" && !config.model.is_empty() {
-                        Some(config.model)
-                    } else {
-                        None
-                    }
-                }
-                Ok(None) => {
-                    info!("📝 No transcript config found in database");
-                    None
-                }
-                Err(e) => {
-                    warn!("⚠️ Failed to get transcript config: {}", e);
-                    None
-                }
-            };
-
-            // If loaded model matches config, reuse it
-            if let Some(ref expected_model) = configured_model {
-                if current_model == *expected_model {
-                    info!(
-                        "✅ Loaded model '{}' matches saved config, reusing",
-                        current_model
-                    );
-                    return Ok(engine);
-                } else {
-                    info!(
-                        "🔄 Loaded model '{}' doesn't match saved config '{}', reloading correct model...",
-                        current_model, expected_model
-                    );
-                    // Unload the incorrect model
-                    engine.unload_model().await;
-                    info!("📉 Unloaded incorrect model '{}'", current_model);
-                    // Continue to model loading logic below
-                }
-            } else {
-                // No specific config saved, accept currently loaded model
-                info!(
-                    "✅ No specific model configured, using currently loaded model: '{}'",
-                    current_model
-                );
-                return Ok(engine);
-            }
-        } else {
-            info!("🔄 Whisper engine exists but no model loaded, will load model from config");
-        }
-    }
-
-    // Initialize new engine if needed
-    info!("Initializing Whisper engine");
-
-    // First ensure the engine is initialized
-    if let Err(e) = crate::whisper_engine::commands::whisper_init().await {
-        return Err(format!("Failed to initialize Whisper engine: {}", e));
-    }
-
-    // Get the engine reference
-    let engine = {
-        let engine_guard = crate::whisper_engine::commands::WHISPER_ENGINE
-            .lock()
-            .unwrap();
-        engine_guard
+            .map_err(|_| "Could not read Transcription settings".to_string())?
+    } else {
+        None
+    };
+    let effective_key = api_key.or_else(|| {
+        stored_setting
             .as_ref()
-            .cloned()
-            .ok_or("Failed to get initialized engine")?
-    };
+            .and_then(|setting| registration.read_key(setting))
+    });
+    registration
+        .validate(model, effective_key)
+        .map_err(|error| error.to_string())?;
+    SettingsRepository::save_transcript_config_with_key(
+        pool,
+        provider,
+        model,
+        credential_column.zip(api_key),
+    )
+    .await
+    .map_err(|_| "Could not save Transcription settings".to_string())
+}
 
-    // Get model configuration from API
-    let model_to_load =
-        match crate::api::api::api_get_transcript_config(app.clone(), app.clone().state(), None)
+pub async fn prepare_transcription<R: Runtime>(app: &AppHandle<R>) -> Result<Adapter, String> {
+    let state = app
+        .try_state::<AppState>()
+        .ok_or_else(|| "Transcription settings are not ready".to_string())?;
+    let config = load_transcript_config(state.db_manager.pool())
+        .await
+        .map_err(|_| "Could not read Transcription settings".to_string())?;
+    prepare_adapter(config)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+async fn prepare_adapter(config: Option<TranscriptConfig>) -> Result<Adapter, TranscriptionError> {
+    let (provider, model, api_key) = match config {
+        Some(config) => (config.provider, Some(config.model), config.api_key),
+        None => (PARAKEET_PROVIDER.to_string(), None, None),
+    };
+    let registration = require_registered_provider(&provider)?;
+    if let Some(model) = &model {
+        registration.validate(model, api_key.as_deref())?;
+    }
+    (registration.prepare)(model, api_key).await
+}
+
+fn require_registered_provider(
+    id: &str,
+) -> Result<&'static ProviderRegistration, TranscriptionError> {
+    registered_provider(id).ok_or_else(|| {
+        TranscriptionError::Configuration(format!("Unsupported transcription provider '{id}'"))
+    })
+}
+
+fn prepare_whisper(model: Option<String>, _api_key: Option<String>) -> Preparation {
+    Box::pin(async move {
+        use whisper_engine::commands::{whisper_init, WHISPER_ENGINE};
+
+        let model = model.ok_or_else(|| {
+            TranscriptionError::Configuration("Choose a local Whisper model".into())
+        })?;
+        whisper_init()
             .await
-        {
-            Ok(Some(config)) => {
-                info!(
-                    "Got transcript config from API - provider: {}, model: {}",
-                    config.provider, config.model
-                );
-                if config.provider == "localWhisper" {
-                    info!("Using model from API config: {}", config.model);
-                    config.model
-                } else {
-                    // Non-Whisper provider (e.g., parakeet) - this function shouldn't be called
-                    return Err(format!(
-                        "Cannot initialize Whisper engine: Config uses '{}' provider. This is a bug in the transcription task initialization.",
-                        config.provider
-                    ));
-                }
-            }
-            Ok(None) => {
-                info!("No transcript config found in API, falling back to 'small'");
-                "small".to_string()
-            }
-            Err(e) => {
-                warn!(
-                    "Failed to get transcript config from API: {}, falling back to 'small'",
-                    e
-                );
-                "small".to_string()
-            }
+            .map_err(TranscriptionError::EngineFailed)?;
+        let engine = WHISPER_ENGINE
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or(TranscriptionError::ModelNotLoaded)?;
+        if engine.get_current_model().await.as_deref() != Some(model.as_str()) {
+            engine
+                .discover_models()
+                .await
+                .map_err(|error| TranscriptionError::EngineFailed(error.to_string()))?;
+            engine
+                .load_model(&model)
+                .await
+                .map_err(|error| TranscriptionError::EngineFailed(error.to_string()))?;
+        }
+        Ok(Arc::new(WhisperProvider::new(engine, model)) as Adapter)
+    })
+}
+
+fn prepare_parakeet(model: Option<String>, _api_key: Option<String>) -> Preparation {
+    Box::pin(async move {
+        use parakeet_engine::commands::{
+            load_available_parakeet_model, parakeet_init, PARAKEET_ENGINE,
         };
 
-    info!("Selected model to load: {}", model_to_load);
+        parakeet_init()
+            .await
+            .map_err(TranscriptionError::EngineFailed)?;
+        let engine = PARAKEET_ENGINE
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or(TranscriptionError::ModelNotLoaded)?;
+        let model = if let Some(model) = model {
+            if engine.get_current_model().await.as_deref() != Some(model.as_str()) {
+                engine
+                    .discover_models()
+                    .await
+                    .map_err(|error| TranscriptionError::EngineFailed(error.to_string()))?;
+                engine
+                    .load_model(&model)
+                    .await
+                    .map_err(|error| TranscriptionError::EngineFailed(error.to_string()))?;
+            }
+            model
+        } else {
+            load_available_parakeet_model()
+                .await
+                .map_err(TranscriptionError::EngineFailed)?
+        };
+        Ok(Arc::new(ParakeetProvider::new(engine, model)) as Adapter)
+    })
+}
 
-    // Discover available models to check if the desired model is downloaded
-    let models = engine
-        .discover_models()
+fn prepare_groq(model: Option<String>, api_key: Option<String>) -> Preparation {
+    Box::pin(async move {
+        Ok(Arc::new(GroqProvider::new(
+            model.unwrap_or_default(),
+            api_key.as_deref().unwrap_or_default(),
+        )?) as Adapter)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audio::transcription::provider::TranscriptResult;
+    use async_trait::async_trait;
+
+    struct FixtureAdapter(String);
+
+    #[async_trait]
+    impl TranscriptionProvider for FixtureAdapter {
+        async fn transcribe(
+            &self,
+            _audio: Vec<f32>,
+            _language: Option<String>,
+        ) -> Result<TranscriptResult, TranscriptionError> {
+            Ok(TranscriptResult::from_chunk(
+                self.provider_name(),
+                self.0.clone(),
+                "好".into(),
+                1.0,
+            ))
+        }
+
+        async fn is_model_loaded(&self) -> bool {
+            true
+        }
+
+        async fn get_current_model(&self) -> Option<String> {
+            Some(self.0.clone())
+        }
+
+        fn provider_name(&self) -> &'static str {
+            "fixture-asr"
+        }
+    }
+
+    pub(super) const FIXTURE_PROVIDER: ProviderRegistration = ProviderRegistration {
+        id: "fixture-asr",
+        credential: None,
+        prepare: |model, _api_key| {
+            Box::pin(async move { Ok(Arc::new(FixtureAdapter(model.unwrap())) as Adapter) })
+        },
+    };
+
+    async fn settings_pool() -> SqlitePool {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::raw_sql(include_str!(
+            "../../../migrations/20250916100000_initial_schema.sql"
+        ))
+        .execute(&pool)
         .await
-        .map_err(|e| format!("Failed to discover models: {}", e))?;
+        .unwrap();
+        pool
+    }
 
-    info!("Discovered {} models", models.len());
-    for model in &models {
-        info!(
-            "Model: {} - Status: {:?} - Path: {}",
-            model.name,
-            model.status,
-            model.path.display()
+    #[tokio::test]
+    async fn prepares_registered_adapter_via_the_same_entry_point() {
+        let pool = settings_pool().await;
+        assert!(load_transcript_config(&pool).await.unwrap().is_none());
+        store_transcript_config(&pool, "fixture-asr", "test-model", None)
+            .await
+            .unwrap();
+        let adapter = prepare_adapter(load_transcript_config(&pool).await.unwrap())
+            .await
+            .unwrap();
+        let result = adapter.transcribe(vec![0.0; 16_000], None).await.unwrap();
+        assert_eq!(result.provider, "fixture-asr");
+        assert_eq!(result.model, "test-model");
+        assert_eq!(result.text, "好");
+    }
+
+    #[tokio::test]
+    async fn each_prepared_groq_adapter_keeps_its_model() {
+        let pool = settings_pool().await;
+        store_transcript_config(
+            &pool,
+            GROQ_PROVIDER,
+            "whisper-large-v3",
+            Some("fixture-key"),
+        )
+        .await
+        .unwrap();
+        let first = prepare_adapter(load_transcript_config(&pool).await.unwrap())
+            .await
+            .unwrap();
+        store_transcript_config(&pool, GROQ_PROVIDER, "changed-model", None)
+            .await
+            .unwrap();
+        let next_config = load_transcript_config(&pool).await.unwrap().unwrap();
+        assert_eq!(next_config.api_key.as_deref(), Some("fixture-key"));
+        let next = prepare_adapter(Some(next_config)).await.unwrap();
+        assert_eq!(
+            first.get_current_model().await.as_deref(),
+            Some("whisper-large-v3")
+        );
+        assert_eq!(
+            next.get_current_model().await.as_deref(),
+            Some("changed-model")
         );
     }
 
-    // Check if the desired model is available
-    let model_info = models.iter().find(|model| model.name == model_to_load);
+    #[tokio::test]
+    async fn unregistered_or_missing_credentials_configurations_fail() {
+        for provider in ["unregistered-asr", GROQ_PROVIDER] {
+            let result = prepare_adapter(Some(TranscriptConfig {
+                provider: provider.into(),
+                model: "fixture-model".into(),
+                api_key: None,
+            }))
+            .await;
+            assert!(matches!(result, Err(TranscriptionError::Configuration(_))));
+        }
+        assert_eq!(default_transcript_config().provider, PARAKEET_PROVIDER);
+    }
 
-    if model_info.is_none() {
-        info!(
-            "Model '{}' not found in discovered models. Available models: {:?}",
-            model_to_load,
-            models.iter().map(|m| &m.name).collect::<Vec<_>>()
+    #[tokio::test]
+    async fn rejected_credential_update_keeps_the_previous_model_and_key() {
+        let pool = settings_pool().await;
+        store_transcript_config(&pool, GROQ_PROVIDER, "previous-model", Some("fixture-key"))
+            .await
+            .unwrap();
+        sqlx::query(
+            "CREATE TRIGGER reject_fixture_key BEFORE UPDATE OF groqApiKey ON transcript_settings \
+             WHEN NEW.groqApiKey = 'reject-key' BEGIN SELECT RAISE(ABORT, 'invalid key'); END",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        assert!(
+            store_transcript_config(&pool, GROQ_PROVIDER, "changed-model", Some("reject-key"))
+                .await
+                .is_err()
         );
+        let config = load_transcript_config(&pool).await.unwrap().unwrap();
+        assert_eq!(config.model, "previous-model");
+        assert_eq!(config.api_key.as_deref(), Some("fixture-key"));
     }
-
-    match model_info {
-        Some(model) => {
-            match model.status {
-                crate::whisper_engine::ModelStatus::Available => {
-                    info!("Loading model: {}", model_to_load);
-                    engine
-                        .load_model(&model_to_load)
-                        .await
-                        .map_err(|e| format!("Failed to load model '{}': {}", model_to_load, e))?;
-                    info!("✅ Model '{}' loaded successfully", model_to_load);
-                }
-                crate::whisper_engine::ModelStatus::Missing => {
-                    return Err(format!(
-                        "Model '{}' is not downloaded. Please download it first from the settings.",
-                        model_to_load
-                    ));
-                }
-                crate::whisper_engine::ModelStatus::Downloading { progress } => {
-                    return Err(format!("Model '{}' is currently downloading ({}%). Please wait for it to complete.", model_to_load, progress));
-                }
-                crate::whisper_engine::ModelStatus::Error(ref err) => {
-                    return Err(format!("Model '{}' has an error: {}. Please check the model or try downloading it again.", model_to_load, err));
-                }
-                crate::whisper_engine::ModelStatus::Corrupted { .. } => {
-                    return Err(format!("Model '{}' is corrupted. Please delete it and download again from the settings.", model_to_load));
-                }
-            }
-        }
-        None => {
-            // Check if we have any available models and try to load the first one
-            let available_models: Vec<_> = models
-                .iter()
-                .filter(|m| matches!(m.status, crate::whisper_engine::ModelStatus::Available))
-                .collect();
-
-            if let Some(fallback_model) = available_models.first() {
-                warn!(
-                    "Model '{}' not found, falling back to available model: '{}'",
-                    model_to_load, fallback_model.name
-                );
-                engine.load_model(&fallback_model.name).await.map_err(|e| {
-                    format!(
-                        "Failed to load fallback model '{}': {}",
-                        fallback_model.name, e
-                    )
-                })?;
-                info!(
-                    "✅ Fallback model '{}' loaded successfully",
-                    fallback_model.name
-                );
-            } else {
-                return Err(format!("Model '{}' is not supported and no other models are available. Please download a model from the settings.", model_to_load));
-            }
-        }
-    }
-
-    Ok(engine)
 }

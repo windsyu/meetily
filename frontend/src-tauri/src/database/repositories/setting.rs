@@ -155,6 +155,34 @@ impl SettingsRepository {
         provider: &str,
         model: &str,
     ) -> std::result::Result<(), sqlx::Error> {
+        Self::save_transcript_config_with_key(pool, provider, model, None).await
+    }
+
+    pub(crate) async fn save_transcript_config_with_key(
+        pool: &SqlitePool,
+        provider: &str,
+        model: &str,
+        credential: Option<(&'static str, &str)>,
+    ) -> std::result::Result<(), sqlx::Error> {
+        if let Some((column, key)) = credential {
+            let query = format!(
+                r#"
+                INSERT INTO transcript_settings (id, provider, model, "{column}")
+                VALUES ('1', $1, $2, $3)
+                ON CONFLICT(id) DO UPDATE SET
+                    provider = excluded.provider,
+                    model = excluded.model,
+                    "{column}" = excluded."{column}"
+                "#
+            );
+            sqlx::query(&query)
+                .bind(provider)
+                .bind(model)
+                .bind(key)
+                .execute(pool)
+                .await?;
+            return Ok(());
+        }
         sqlx::query(
             r#"
             INSERT INTO transcript_settings (id, provider, model)
@@ -168,39 +196,6 @@ impl SettingsRepository {
         .bind(model)
         .execute(pool)
         .await?;
-
-        Ok(())
-    }
-
-    pub async fn save_transcript_api_key(
-        pool: &SqlitePool,
-        provider: &str,
-        api_key: &str,
-    ) -> std::result::Result<(), sqlx::Error> {
-        let api_key_column = match provider {
-            "localWhisper" => "whisperApiKey",
-            "parakeet" => return Ok(()), // Parakeet doesn't need an API key, return early
-            "deepgram" => "deepgramApiKey",
-            "elevenLabs" => "elevenLabsApiKey",
-            "groq" => "groqApiKey",
-            "openai" => "openaiApiKey",
-            _ => {
-                return Err(sqlx::Error::Protocol(
-                    format!("Invalid provider: {}", provider).into(),
-                ))
-            }
-        };
-
-        let query = format!(
-            r#"
-            INSERT INTO transcript_settings (id, provider, model, "{}")
-            VALUES ('1', 'parakeet', '{}', $1)
-            ON CONFLICT(id) DO UPDATE SET
-                "{}" = $1
-            "#,
-            api_key_column, crate::config::DEFAULT_PARAKEET_MODEL, api_key_column
-        );
-        sqlx::query(&query).bind(api_key).execute(pool).await?;
 
         Ok(())
     }

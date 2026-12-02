@@ -1,6 +1,6 @@
 {
-  "name": "Daily Standup",
-  "description": "Time-boxed daily updates for engineering/product teams.",
+  "name": "每日站会",
+  "description": "面向工程/产品团队的定时每日进度更新。",
   "sections": [
     {
       "title": "Date",

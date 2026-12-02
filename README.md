@@ -193,6 +193,8 @@ All data stays on your machine. Transcription models, recordings, and transcript
 
 Use your own OpenAI-compatible endpoint for AI summaries. Perfect for organizations with custom AI infrastructure or preferred providers.
 
+In summary model settings, choose the custom server option for Responses API or Chat Completions. The two options share the server configuration. You can enter a base URL such as `https://example.com/v1` or a complete endpoint URL.
+
 <p align="center">
     <img src="docs/custom.png" width="650" style="border-radius: 10px;" alt="Custom OpenAI Endpoint Configuration" />
 </p>
@@ -282,6 +284,7 @@ MIT License - Feel free to use this project for your own purposes.
 - We borrowed some code from [transcribe-rs](https://crates.io/crates/transcribe-rs).
 - Thanks to **NVIDIA** for developing the **Parakeet** model.
 - Thanks to [istupakov](https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx) for providing the **ONNX conversion** of the Parakeet model.
+- Simplified Chinese interface translations are adapted from [RouE-559/meetily-chinese](https://github.com/RouE-559/meetily-chinese/tree/5856cb08f4ea15eeca3a2066e22bafc563568bc7).
 
 ## Star History
 

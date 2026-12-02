@@ -11,7 +11,7 @@ import {
 } from "@/components/ui/tooltip";
 
 export function SetupOverviewStep() {
-  const { goNext } = useOnboarding();
+  const { goNext, goToStep } = useOnboarding();
   const [isMac, setIsMac] = useState(false);
 
   useEffect(() => {
@@ -30,12 +30,12 @@ export function SetupOverviewStep() {
     {
       number: 1,
       type: 'transcription',
-      title: 'Download Transcription Engine',
+      title: '下载转录引擎',
     },
     {
       number: 2,
       type: 'summarization',
-      title: 'Download Summarization Engine',
+      title: '下载摘要引擎',
     },
   ];
 
@@ -45,8 +45,10 @@ export function SetupOverviewStep() {
 
   return (
     <OnboardingContainer
-      title="Setup Overview"
-      description="Meetily requires that you download the Transcription & Summarization AI models for the software to work."
+      title="设置概览"
+      description={isMac
+        ? '下载模型进行本地转录，或设置云端转录。'
+        : '下载用于本地转录和生成摘要的模型。'}
       step={2}
       totalSteps={isMac ? 4 : 3}
     >
@@ -62,19 +64,18 @@ export function SetupOverviewStep() {
                 >
                   <div className="flex-1 ml-1">
                     <h3 className="font-medium text-gray-900 flex items-center gap-2">
-                        Step {step.number} :  {step.title}
+                        第 {step.number} 步：{step.title}
 
                         {step.type === "summarization" && (
                             <TooltipProvider>
                             <Tooltip>
                                 <TooltipTrigger asChild>
-                                <button className="text-gray-400 hover:text-gray-600">
+                                <button aria-label="了解摘要引擎" className="text-gray-400 hover:text-gray-600">
                                     <Info className="w-4 h-4" />
                                 </button>
                                 </TooltipTrigger>
                                 <TooltipContent className="max-w-xs text-sm">
-                                You can also select external AI providers like OpenAI, Claude, or
-                                Ollama for summary generation in settings.
+                                您也可以在设置中选择 OpenAI、Claude 或 Ollama 等外部 AI 提供商来生成摘要。
                                 </TooltipContent>
                             </Tooltip>
                             </TooltipProvider>
@@ -94,8 +95,18 @@ export function SetupOverviewStep() {
             onClick={handleContinue}
             className="w-full h-11 bg-gray-900 hover:bg-gray-800 text-white"
           >
-            Let's Go
+            开始吧
           </Button>
+          {isMac && (
+            <div className="space-y-2 text-center">
+              <Button variant="outline" onClick={() => goToStep(4)} className="w-full">
+                跳过本地转录模型下载
+              </Button>
+              <p className="text-xs text-gray-600">
+                授予麦克风权限后，前往「设置 → 转录」选择「云端转录（Groq）」。
+              </p>
+            </div>
+          )}
           <div className="text-center">
             <a
               href="https://github.com/Zackriya-Solutions/meeting-minutes"
@@ -103,7 +114,7 @@ export function SetupOverviewStep() {
               rel="noopener noreferrer"
               className="text-xs text-gray-600 hover:underline"
             >
-              Report issues on GitHub
+              在 GitHub 上反馈问题
             </a>
           </div>
         </div>

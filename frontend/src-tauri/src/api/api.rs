@@ -6,6 +6,7 @@ use tauri::{AppHandle, Runtime};
 use tauri_plugin_store::StoreExt;
 
 use crate::{
+    audio::transcription,
     database::{
         models::MeetingModel,
         repositories::{
@@ -14,7 +15,13 @@ use crate::{
         },
     },
     state::AppState,
-    summary::CustomOpenAIConfig,
+    summary::{
+        llm_client::{
+            build_openai_responses_body, read_openai_responses, resolve_custom_openai_endpoint,
+            OpenAIProtocol, RESPONSES_EVENT_STREAM,
+        },
+        CustomOpenAIConfig,
+    },
 };
 
 // Hardcoded server URL
@@ -627,48 +634,10 @@ pub async fn api_get_transcript_config<R: Runtime>(
     state: tauri::State<'_, AppState>,
     _auth_token: Option<String>,
 ) -> Result<Option<TranscriptConfig>, String> {
-    log_info!("api_get_transcript_config called (native)");
-    let pool = state.db_manager.pool();
-
-    match SettingsRepository::get_transcript_config(pool).await {
-        Ok(Some(config)) => {
-            log_info!(
-                "Found transcript config: provider={}, model={}",
-                &config.provider,
-                &config.model
-            );
-            match SettingsRepository::get_transcript_api_key(pool, &config.provider).await {
-                Ok(api_key) => {
-                    log_info!("Successfully retrieved transcript config and API key.");
-                    Ok(Some(TranscriptConfig {
-                        provider: config.provider,
-                        model: config.model,
-                        api_key,
-                    }))
-                }
-                Err(e) => {
-                    log_error!(
-                        "Failed to get transcript API key for provider {}: {}",
-                        &config.provider,
-                        e
-                    );
-                    Err(e.to_string())
-                }
-            }
-        }
-        Ok(None) => {
-            log_info!("No transcript config found, returning default.");
-            Ok(Some(TranscriptConfig {
-                provider: "parakeet".to_string(),
-                model: crate::config::DEFAULT_PARAKEET_MODEL.to_string(),
-                api_key: None,
-            }))
-        }
-        Err(e) => {
-            log_error!("Failed to get transcript config: {}", e);
-            Err(e.to_string())
-        }
-    }
+    let config = transcription::load_transcript_config(state.db_manager.pool())
+        .await
+        .map_err(|_| "Could not read Transcription settings".to_string())?;
+    Ok(Some(config.unwrap_or_else(transcription::default_transcript_config)))
 }
 
 #[tauri::command]
@@ -680,30 +649,13 @@ pub async fn api_save_transcript_config<R: Runtime>(
     api_key: Option<String>,
     _auth_token: Option<String>,
 ) -> Result<serde_json::Value, String> {
-    log_info!(
-        "Transcript config save requested; provider={}, model={}",
-        provider,
-        model
-    );
-    let pool = state.db_manager.pool();
-
-    if let Err(e) = SettingsRepository::save_transcript_config(pool, &provider, &model).await {
-        log_error!("Failed to save transcript config: {}", e);
-        return Err(e.to_string());
-    }
-
-    if let Some(key) = api_key {
-        if !key.is_empty() {
-            log_info!("API key provided, saving for transcript provider...");
-            if let Err(e) = SettingsRepository::save_transcript_api_key(pool, &provider, &key).await
-            {
-                log_error!("Failed to save transcript API key: {}", e);
-                return Err(e.to_string());
-            }
-        }
-    }
-
-    log_info!("Successfully saved transcript configuration.");
+    transcription::store_transcript_config(
+        state.db_manager.pool(),
+        &provider,
+        &model,
+        api_key.as_deref(),
+    )
+    .await?;
     Ok(
         serde_json::json!({ "status": "success", "message": "Transcript configuration saved successfully" }),
     )
@@ -716,6 +668,18 @@ pub async fn api_get_transcript_api_key<R: Runtime>(
     provider: String,
     _auth_token: Option<String>,
 ) -> Result<String, String> {
+    if let Some(registration) = transcription::registered_provider(&provider) {
+        if registration.credential_column().is_some() {
+            let setting = SettingsRepository::get_transcript_config(state.db_manager.pool())
+                .await
+                .map_err(|_| "Could not read Transcription settings".to_string())?;
+            return Ok(setting
+                .as_ref()
+                .and_then(|setting| registration.read_key(setting))
+                .unwrap_or_default()
+                .to_string());
+        }
+    }
     log_info!(
         "api_get_transcript_api_key called (native) for provider '{}'",
         &provider
@@ -1193,6 +1157,7 @@ pub async fn api_save_custom_openai_config<R: Runtime>(
     max_tokens: Option<i32>,
     temperature: Option<f32>,
     top_p: Option<f32>,
+    protocol: Option<OpenAIProtocol>,
 ) -> Result<serde_json::Value, String> {
     log_info!(
         "Custom OpenAI config save requested; endpoint_origin={}, model={}",
@@ -1208,10 +1173,7 @@ pub async fn api_save_custom_openai_config<R: Runtime>(
         return Err("Model name is required".to_string());
     }
 
-    // Validate endpoint URL format
-    if !endpoint.starts_with("http://") && !endpoint.starts_with("https://") {
-        return Err("Endpoint must start with http:// or https://".to_string());
-    }
+    let (request_url, _) = resolve_custom_openai_endpoint(&endpoint, protocol)?;
 
     // Validate optional numeric parameters
     if let Some(temp) = temperature {
@@ -1231,7 +1193,11 @@ pub async fn api_save_custom_openai_config<R: Runtime>(
     }
 
     let config = CustomOpenAIConfig {
-        endpoint: endpoint.trim().to_string(),
+        endpoint: if protocol.is_some() {
+            request_url.to_string()
+        } else {
+            endpoint.trim().to_string()
+        },
         api_key: api_key.filter(|k| !k.trim().is_empty()),
         model: model.trim().to_string(),
         max_tokens,
@@ -1249,7 +1215,8 @@ pub async fn api_save_custom_openai_config<R: Runtime>(
             );
             Ok(serde_json::json!({
                 "status": "success",
-                "message": "Custom OpenAI configuration saved successfully"
+                "message": "Custom OpenAI configuration saved successfully",
+                "endpoint": config.endpoint,
             }))
         }
         Err(e) => {
@@ -1292,11 +1259,11 @@ pub async fn api_get_custom_openai_config<R: Runtime>(
 /// Tests the connection to a custom OpenAI-compatible endpoint
 /// Makes a minimal request to verify the endpoint is reachable and responds correctly
 #[tauri::command]
-pub async fn api_test_custom_openai_connection<R: Runtime>(
-    _app: AppHandle<R>,
+pub async fn api_test_custom_openai_connection(
     endpoint: String,
     api_key: Option<String>,
     model: String,
+    protocol: Option<OpenAIProtocol>,
 ) -> Result<serde_json::Value, String> {
     let endpoint_origin = url_origin_for_log(&endpoint);
     log_info!(
@@ -1305,106 +1272,101 @@ pub async fn api_test_custom_openai_connection<R: Runtime>(
         model
     );
 
-    if !endpoint.starts_with("http://") && !endpoint.starts_with("https://") {
-        return Err("Endpoint must start with http:// or https://".to_string());
-    }
-
-    let url = format!("{}/chat/completions", endpoint.trim_end_matches('/'));
-    let test_request = serde_json::json!({
-        "model": model,
-        "messages": [{"role": "user", "content": "Hi"}],
-        "max_tokens": 5
-    });
+    let (url, protocol) = resolve_custom_openai_endpoint(&endpoint, protocol)?;
+    let test_request = match protocol {
+        OpenAIProtocol::Responses => {
+            build_openai_responses_body(&model, "Reply with OK.", "Hi", None, None, None)
+        }
+        OpenAIProtocol::ChatCompletions => serde_json::json!({
+            "model": model,
+            "messages": [{"role": "user", "content": "Hi"}],
+            "max_tokens": 5
+        }),
+    };
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(30))
         .build()
         .map_err(|error| format!("Failed to create HTTP client: {}", error))?;
     let mut request = client
-        .post(&url)
+        .post(url)
         .header("Content-Type", "application/json")
         .json(&test_request);
 
+    if protocol == OpenAIProtocol::Responses {
+        request = request.header(reqwest::header::ACCEPT, RESPONSES_EVENT_STREAM);
+    }
     if let Some(key) = api_key.filter(|key| !key.trim().is_empty()) {
         request = request.header("Authorization", format!("Bearer {}", key));
     }
 
-    match request.send().await {
-        Ok(response) => {
-            let status = response.status();
-            let response_text = response.text().await.unwrap_or_default();
-            log_info!(
-                "Custom OpenAI connection response; endpoint_origin={}, status={}, response_bytes={}",
-                endpoint_origin,
-                status,
-                response_text.len()
-            );
+    let response = request.send().await.map_err(|error| {
+        log_error!(
+            "Custom OpenAI connection request failed; endpoint_origin={}, error_class={}",
+            endpoint_origin,
+            reqwest_error_class(&error)
+        );
+        if error.is_timeout() {
+            "Connection timed out. Please check the endpoint URL.".to_string()
+        } else if error.is_connect() {
+            "Could not connect to endpoint. Please verify the URL is correct and the server is running.".to_string()
+        } else {
+            format!("Connection failed: {}", error)
+        }
+    })?;
+    let status = response.status();
+    let validation = if status.is_success() && protocol == OpenAIProtocol::Responses {
+        read_openai_responses(response, None).await.map(|_| ())
+    } else {
+        let response_text = response.text().await.unwrap_or_default();
+        log_info!(
+            "Custom OpenAI connection response; endpoint_origin={}, status={}, response_bytes={}",
+            endpoint_origin,
+            status,
+            response_text.len()
+        );
 
-            if status.is_success() {
-                match serde_json::from_str::<serde_json::Value>(&response_text) {
-                    Ok(json) if json
-                        .get("choices")
-                        .and_then(serde_json::Value::as_array)
-                        .and_then(|choices| choices.first())
-                        .and_then(|choice| choice.get("message"))
-                        .and_then(|message| {
-                            message
-                                .get("content")
-                                .or_else(|| message.get("reasoning_content"))
-                        })
-                        .is_some() =>
-                    {
-                        log_info!(
-                            "Custom OpenAI connection validated; endpoint_origin={}, status={}",
-                            endpoint_origin,
-                            status
-                        );
-                        Ok(serde_json::json!({
-                            "status": "success",
-                            "message": "Connection successful and response validated",
-                            "http_status": status.as_u16()
-                        }))
-                    }
-                    Ok(_) => {
-                        log_warn!(
-                            "Custom OpenAI response is not compatible; endpoint_origin={}, status={}",
-                            endpoint_origin,
-                            status
-                        );
-                        Err("Endpoint is reachable but doesn't appear to be OpenAI-compatible. Response is missing 'choices' array or 'message.content' / 'message.reasoning_content' field.".to_string())
-                    }
-                    Err(error) => {
-                        log_warn!(
-                            "Custom OpenAI response is invalid JSON; endpoint_origin={}, status={}",
-                            endpoint_origin,
-                            status
-                        );
-                        Err(format!("Endpoint is reachable but returned invalid JSON: {}. Response: {}", error, response_text))
-                    }
-                }
-            } else {
-                log_warn!(
-                    "Custom OpenAI connection failed; endpoint_origin={}, status={}",
-                    endpoint_origin,
-                    status
-                );
-                Err(format!("Connection failed with status {}: {}", status, response_text))
-            }
-        }
-        Err(error) => {
-            log_error!(
-                "Custom OpenAI connection request failed; endpoint_origin={}, error_class={}",
+        if !status.is_success() {
+            log_warn!(
+                "Custom OpenAI connection failed; endpoint_origin={}, status={}",
                 endpoint_origin,
-                reqwest_error_class(&error)
+                status
             );
-            if error.is_timeout() {
-                Err("Connection timed out. Please check the endpoint URL.".to_string())
-            } else if error.is_connect() {
-                Err("Could not connect to endpoint. Please verify the URL is correct and the server is running.".to_string())
-            } else {
-                Err(format!("Connection failed: {}", error))
-            }
+            return Err(format!("Connection failed with status {}: {}", status, response_text));
         }
+
+        match serde_json::from_str::<serde_json::Value>(&response_text) {
+            Ok(json) if json
+                .get("choices")
+                .and_then(serde_json::Value::as_array)
+                .and_then(|choices| choices.first())
+                .and_then(|choice| choice.get("message"))
+                .and_then(|message| {
+                    message.get("content").or_else(|| message.get("reasoning_content"))
+                })
+                .is_some() => Ok(()),
+            Ok(_) => Err("Endpoint is reachable but doesn't appear to be OpenAI-compatible. Response is missing 'choices' array or 'message.content' / 'message.reasoning_content' field.".to_string()),
+            Err(error) => Err(format!("Endpoint is reachable but returned invalid JSON: {}. Response: {}", error, response_text)),
+        }
+    };
+    if let Err(error) = validation {
+        log_warn!(
+            "Custom OpenAI response validation failed; endpoint_origin={}, status={}",
+            endpoint_origin,
+            status
+        );
+        return Err(error);
     }
+
+    log_info!(
+        "Custom OpenAI connection validated; endpoint_origin={}, status={}",
+        endpoint_origin,
+        status
+    );
+    Ok(serde_json::json!({
+        "status": "success",
+        "message": "Connection successful and response validated",
+        "http_status": status.as_u16()
+    }))
 }
 
 #[cfg(test)]

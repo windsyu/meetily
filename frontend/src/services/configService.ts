@@ -36,6 +36,8 @@ export interface CustomOpenAIConfig {
   topP: number | null;
 }
 
+export type CustomOpenAIProtocol = 'chat-completions' | 'responses';
+
 export interface RecordingPreferences {
   device_selection_version: [number, number];
   preferred_mic_device: string | null;
@@ -84,14 +86,18 @@ export class ConfigService {
    * @param config - CustomOpenAIConfig to save
    * @returns Promise with result status
    */
-  async saveCustomOpenAIConfig(config: CustomOpenAIConfig): Promise<{ status: string; message: string }> {
-    return invoke<{ status: string; message: string }>('api_save_custom_openai_config', {
+  async saveCustomOpenAIConfig(
+    config: CustomOpenAIConfig,
+    protocol?: CustomOpenAIProtocol,
+  ): Promise<{ status: string; message: string; endpoint: string }> {
+    return invoke<{ status: string; message: string; endpoint: string }>('api_save_custom_openai_config', {
       endpoint: config.endpoint,
       apiKey: config.apiKey,
       model: config.model,
       maxTokens: config.maxTokens,
       temperature: config.temperature,
       topP: config.topP,
+      protocol,
     });
   }
 
@@ -105,12 +111,14 @@ export class ConfigService {
   async testCustomOpenAIConnection(
     endpoint: string,
     apiKey: string | null,
-    model: string
+    model: string,
+    protocol?: CustomOpenAIProtocol,
   ): Promise<{ status: string; message: string; http_status?: number }> {
     return invoke<{ status: string; message: string; http_status?: number }>('api_test_custom_openai_connection', {
       endpoint,
       apiKey,
       model,
+      protocol,
     });
   }
 }

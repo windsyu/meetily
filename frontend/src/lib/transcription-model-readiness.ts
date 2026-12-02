@@ -22,7 +22,20 @@ const PROVIDER_COMMANDS: Record<string, ProviderCommands> = {
 };
 
 export function getProviderCommands(provider: string): ProviderCommands | null {
-  return PROVIDER_COMMANDS[provider] ?? null;
+  return Object.prototype.hasOwnProperty.call(PROVIDER_COMMANDS, provider)
+    ? PROVIDER_COMMANDS[provider]
+    : null;
+}
+
+export async function checkLocalRecordingModel(
+  provider: string | null,
+  invoke: (command: string) => Promise<unknown>,
+): Promise<boolean> {
+  const commands = provider === null ? null : getProviderCommands(provider);
+  if (!commands) return true;
+
+  await invoke(commands.initialize);
+  return await invoke(commands.hasAvailableModels) === true;
 }
 
 export function hasDownloadingModel(models: ModelWithStatus[]): boolean {

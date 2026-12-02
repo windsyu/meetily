@@ -1,12 +1,16 @@
+use futures_util::TryStreamExt;
 use reqwest::{header, Client};
 use serde::{Deserialize, Serialize};
 use std::future::Future;
 use std::path::PathBuf;
 use std::time::Duration;
+use tokio::io::{AsyncBufRead, AsyncBufReadExt};
+use tokio_util::io::StreamReader;
 use tokio_util::sync::CancellationToken;
 use log::{info, warn};
 
 const REQUEST_TIMEOUT_DURATION: Duration = Duration::from_secs(300);
+pub(crate) const RESPONSES_EVENT_STREAM: &str = "text/event-stream";
 
 async fn await_or_cancel<T>(
     operation: impl Future<Output = T>,
@@ -169,6 +173,262 @@ impl ChatResponse {
     }
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum OpenAIProtocol {
+    ChatCompletions,
+    Responses,
+}
+
+pub(crate) fn resolve_custom_openai_endpoint(
+    endpoint: &str,
+    selected_protocol: Option<OpenAIProtocol>,
+) -> Result<(reqwest::Url, OpenAIProtocol), String> {
+    let invalid_url = || "Endpoint must be a valid http:// or https:// URL".to_string();
+    let mut url = reqwest::Url::parse(endpoint.trim()).map_err(|_| invalid_url())?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+        return Err(invalid_url());
+    }
+
+    let path = url.path().trim_end_matches('/');
+    let (base_path, inferred_protocol) = if let Some(base) = path.strip_suffix("/responses") {
+        (base, OpenAIProtocol::Responses)
+    } else {
+        (
+            path.strip_suffix("/chat/completions").unwrap_or(path),
+            OpenAIProtocol::ChatCompletions,
+        )
+    };
+    let protocol = selected_protocol.unwrap_or(inferred_protocol);
+    let suffix = match protocol {
+        OpenAIProtocol::ChatCompletions => "/chat/completions",
+        OpenAIProtocol::Responses => "/responses",
+    };
+    url.set_path(&format!("{base_path}{suffix}"));
+    Ok((url, protocol))
+}
+
+pub(crate) fn build_openai_responses_body(
+    model_name: &str,
+    system_prompt: &str,
+    user_prompt: &str,
+    max_tokens: Option<u32>,
+    temperature: Option<f32>,
+    top_p: Option<f32>,
+) -> serde_json::Value {
+    let mut body = serde_json::json!({
+        "model": model_name,
+        "instructions": system_prompt,
+        "input": [{"role": "user", "content": [{"type": "input_text", "text": user_prompt}]}],
+        "store": false,
+        "stream": true,
+    });
+    if let Some(max_tokens) = max_tokens {
+        body["max_output_tokens"] = serde_json::json!(max_tokens);
+    }
+    if let Some(temperature) = temperature {
+        body["temperature"] = serde_json::json!(temperature);
+    }
+    if let Some(top_p) = top_p {
+        body["top_p"] = serde_json::json!(top_p);
+    }
+    body
+}
+
+#[derive(Deserialize)]
+struct ResponsesResponse {
+    status: Option<String>,
+    incomplete_details: Option<ResponsesIncompleteDetails>,
+    error: Option<ResponsesError>,
+    #[serde(default)]
+    output: Vec<ResponsesOutput>,
+}
+
+#[derive(Deserialize)]
+struct ResponsesIncompleteDetails {
+    reason: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ResponsesError {
+    message: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum ResponsesOutput {
+    Message {
+        content: Vec<ResponsesContent>,
+    },
+    Reasoning,
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum ResponsesContent {
+    OutputText {
+        text: String,
+    },
+    #[serde(other)]
+    Other,
+}
+
+impl ResponsesResponse {
+    fn completion(&self, streamed_text: &str) -> Result<LlmCompletion, String> {
+        let failure = self
+            .status
+            .as_deref()
+            .filter(|status| *status != "completed")
+            .or_else(|| self.error.as_ref().map(|_| "failed"));
+        if let Some(status) = failure {
+            let reason = self
+                .incomplete_details
+                .as_ref()
+                .and_then(|details| details.reason.as_deref())
+                .or_else(|| self.error.as_ref().and_then(|error| error.message.as_deref()));
+            return Err(match reason {
+                Some(reason) => format!("OpenAI Responses API returned status {status}: {reason}"),
+                None => format!("OpenAI Responses API returned status {status}"),
+            });
+        }
+
+        let text: String = self
+            .output
+            .iter()
+            .filter_map(|item| match item {
+                ResponsesOutput::Message { content } => Some(content),
+                _ => None,
+            })
+            .flatten()
+            .filter_map(|part| match part {
+                ResponsesContent::OutputText { text } => Some(text.as_str()),
+                ResponsesContent::Other => None,
+            })
+            .collect();
+        let content = text.trim();
+        let content = if content.is_empty() {
+            streamed_text.trim()
+        } else {
+            content
+        };
+        if content.is_empty() {
+            return Err("OpenAI Responses API returned no summary text".to_string());
+        }
+
+        Ok(LlmCompletion {
+            content: content.to_string(),
+            reasoning_stripped: self
+                .output
+                .iter()
+                .any(|item| matches!(item, ResponsesOutput::Reasoning)),
+        })
+    }
+}
+
+pub(crate) async fn read_openai_responses(
+    response: reqwest::Response,
+    cancellation_token: Option<&CancellationToken>,
+) -> Result<LlmCompletion, String> {
+    let is_event_stream = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|mime| mime.trim().eq_ignore_ascii_case(RESPONSES_EVENT_STREAM));
+
+    if is_event_stream {
+        let chunks = response.bytes_stream().map_err(std::io::Error::other);
+        await_or_cancel(
+            read_openai_responses_stream(StreamReader::new(chunks)),
+            cancellation_token,
+        )
+        .await?
+    } else {
+        let response = await_or_cancel(response.json::<ResponsesResponse>(), cancellation_token)
+            .await?
+            .map_err(|error| format!("Failed to parse OpenAI Responses API response: {error}"))?;
+        response.completion("")
+    }
+}
+
+async fn read_openai_responses_stream(
+    stream: impl AsyncBufRead + Unpin,
+) -> Result<LlmCompletion, String> {
+    let mut lines = stream.lines();
+    let mut event_name = String::new();
+    let mut event_data = String::new();
+    let mut output_text = String::new();
+    let mut reasoning_stripped = false;
+
+    while let Some(line) = lines
+        .next_line()
+        .await
+        .map_err(|error| format!("Failed to read OpenAI Responses API stream: {error}"))?
+    {
+        if !line.is_empty() {
+            let (field, value) = line.split_once(':').unwrap_or((&line, ""));
+            let value = value.strip_prefix(' ').unwrap_or(value);
+            match field {
+                "event" => value.clone_into(&mut event_name),
+                "data" => {
+                    event_data.push_str(value);
+                    event_data.push('\n');
+                }
+                _ => {}
+            }
+            continue;
+        }
+
+        let data = event_data.trim();
+        if data == "[DONE]" {
+            break;
+        }
+        if !data.is_empty() {
+            let event: serde_json::Value = serde_json::from_str(data)
+                .map_err(|error| format!("Failed to parse OpenAI Responses API event: {error}"))?;
+            let event_type = event["type"].as_str().unwrap_or(&event_name);
+
+            match event_type {
+                "response.output_text.delta" => {
+                    let delta = event["delta"]
+                        .as_str()
+                        .ok_or("OpenAI Responses API text delta is missing its text")?;
+                    output_text.push_str(delta);
+                }
+                "response.output_item.added" | "response.output_item.done" => {
+                    reasoning_stripped |= event["item"]["type"].as_str() == Some("reasoning");
+                }
+                "response.completed" | "response.failed" | "response.incomplete" => {
+                    let mut response = ResponsesResponse::deserialize(&event["response"])
+                        .map_err(|error| format!("Failed to parse OpenAI Responses API response: {error}"))?;
+                    if let Some(status @ ("failed" | "incomplete")) =
+                        event_type.strip_prefix("response.")
+                    {
+                        response.status = Some(status.to_string());
+                    }
+                    let mut completion = response.completion(&output_text)?;
+                    completion.reasoning_stripped |= reasoning_stripped;
+                    return Ok(completion);
+                }
+                "error" => {
+                    let message = event["message"]
+                        .as_str()
+                        .or_else(|| event["error"]["message"].as_str())
+                        .unwrap_or("Unknown error");
+                    return Err(format!("OpenAI Responses API stream error: {message}"));
+                }
+                _ => reasoning_stripped |= event_type.starts_with("response.reasoning_"),
+            }
+        }
+        event_name.clear();
+        event_data.clear();
+    }
+
+    Err("OpenAI Responses API stream ended before response.completed".to_string())
+}
+
 pub(crate) fn ollama_rejects_reasoning_effort(status: reqwest::StatusCode, body: &str) -> bool {
     if !matches!(status.as_u16(), 400 | 422) {
         return false;
@@ -298,18 +558,21 @@ pub(crate) async fn generate_summary(
         .map_err(|e| e.to_string());
     }
 
-    let (api_url, mut headers) = match provider {
+    let (api_url, mut headers, custom_openai_protocol) = match provider {
         LLMProvider::OpenAI => (
             "https://api.openai.com/v1/chat/completions".to_string(),
             header::HeaderMap::new(),
+            None,
         ),
         LLMProvider::Groq => (
             "https://api.groq.com/openai/v1/chat/completions".to_string(),
             header::HeaderMap::new(),
+            None,
         ),
         LLMProvider::OpenRouter => (
             "https://openrouter.ai/api/v1/chat/completions".to_string(),
             header::HeaderMap::new(),
+            None,
         ),
         LLMProvider::Ollama => {
             let host = ollama_endpoint
@@ -318,15 +581,14 @@ pub(crate) async fn generate_summary(
             (
                 format!("{}/v1/chat/completions", host),
                 header::HeaderMap::new(),
+                None,
             )
         }
         LLMProvider::CustomOpenAI => {
             let endpoint = custom_openai_endpoint
                 .ok_or_else(|| "Custom OpenAI endpoint not configured".to_string())?;
-            (
-                format!("{}/chat/completions", endpoint.trim_end_matches('/')),
-                header::HeaderMap::new(),
-            )
+            let (url, protocol) = resolve_custom_openai_endpoint(endpoint, None)?;
+            (url.to_string(), header::HeaderMap::new(), Some(protocol))
         }
         LLMProvider::Claude => {
             let mut header_map = header::HeaderMap::new();
@@ -342,7 +604,11 @@ pub(crate) async fn generate_summary(
                     .parse()
                     .map_err(|_| "Invalid anthropic version".to_string())?,
             );
-            ("https://api.anthropic.com/v1/messages".to_string(), header_map)
+            (
+                "https://api.anthropic.com/v1/messages".to_string(),
+                header_map,
+                None,
+            )
         }
         LLMProvider::BuiltInAI => {
             // This case is handled earlier with early returns
@@ -350,8 +616,10 @@ pub(crate) async fn generate_summary(
         }
     };
 
-    // Add authorization header for non-Claude providers
-    if provider != &LLMProvider::Claude {
+    // Add authorization header for non-Claude providers that use a key
+    if provider != &LLMProvider::Claude
+        && (provider != &LLMProvider::CustomOpenAI || !api_key.trim().is_empty())
+    {
         headers.insert(
             header::AUTHORIZATION,
             format!("Bearer {}", api_key)
@@ -366,8 +634,24 @@ pub(crate) async fn generate_summary(
             .map_err(|_| "Invalid content type".to_string())?,
     );
 
+    let uses_responses_api = custom_openai_protocol == Some(OpenAIProtocol::Responses);
+    if uses_responses_api {
+        headers.insert(
+            header::ACCEPT,
+            header::HeaderValue::from_static(RESPONSES_EVENT_STREAM),
+        );
+    }
     // Build request body based on provider
-    let request_body = if provider != &LLMProvider::Claude {
+    let request_body = if uses_responses_api {
+        build_openai_responses_body(
+            model_name,
+            system_prompt,
+            user_prompt,
+            max_tokens,
+            temperature,
+            top_p,
+        )
+    } else if provider != &LLMProvider::Claude {
         build_openai_compat_chat_body(
             provider,
             model_name,
@@ -501,6 +785,8 @@ pub(crate) async fn generate_summary(
             .completion()
             .ok_or("No text content in LLM response")?;
         Ok(completion)
+    } else if uses_responses_api {
+        read_openai_responses(response, cancellation_token).await
     } else {
         let chat_response = await_or_cancel(
             response.json::<ChatResponse>(),
@@ -579,6 +865,16 @@ mod tests {
         serde_json::from_slice(&request[headers_end..]).expect("request body should be valid JSON")
     }
 
+    async fn write_responses_stream(stream: &mut tokio::net::TcpStream, events: &str) {
+        let mut response = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+        for chunk in events.as_bytes().chunks(1) {
+            response.extend_from_slice(b"1\r\n");
+            response.extend_from_slice(chunk);
+            response.extend_from_slice(b"\r\n");
+        }
+        stream.write_all(&response).await.unwrap();
+    }
+
     #[test]
     fn only_ollama_disables_reasoning_and_custom_sampling_is_preserved() {
         for provider in [
@@ -620,6 +916,285 @@ mod tests {
                     reasoning_stripped: true,
                 }
             );
+        }
+    }
+
+    #[test]
+    fn custom_openai_resolves_explicit_protocols_and_legacy_endpoints() {
+        for (endpoint, selected_protocol, expected_url, expected_protocol) in [
+            (
+                " https://example.com/proxy/v1/responses/?api-version=1 ",
+                None,
+                "https://example.com/proxy/v1/responses?api-version=1",
+                OpenAIProtocol::Responses,
+            ),
+            (
+                "https://example.com/v1/chat/completions",
+                None,
+                "https://example.com/v1/chat/completions",
+                OpenAIProtocol::ChatCompletions,
+            ),
+            (
+                "http://localhost:8000/v1/",
+                None,
+                "http://localhost:8000/v1/chat/completions",
+                OpenAIProtocol::ChatCompletions,
+            ),
+            (
+                "https://example.com/proxy/v1/?api-version=1",
+                Some(OpenAIProtocol::Responses),
+                "https://example.com/proxy/v1/responses?api-version=1",
+                OpenAIProtocol::Responses,
+            ),
+            (
+                "https://example.com/v1/responses",
+                Some(OpenAIProtocol::ChatCompletions),
+                "https://example.com/v1/chat/completions",
+                OpenAIProtocol::ChatCompletions,
+            ),
+            (
+                "https://example.com/v1/chat/completions",
+                Some(OpenAIProtocol::Responses),
+                "https://example.com/v1/responses",
+                OpenAIProtocol::Responses,
+            ),
+        ] {
+            let (url, protocol) =
+                resolve_custom_openai_endpoint(endpoint, selected_protocol).unwrap();
+            assert_eq!(url.as_str(), expected_url);
+            assert_eq!(protocol, expected_protocol);
+        }
+        assert!(resolve_custom_openai_endpoint("https://", None).is_err());
+        assert!(resolve_custom_openai_endpoint("file:///responses", None).is_err());
+    }
+
+    #[test]
+    fn responses_require_completed_visible_text() {
+        let incomplete: ResponsesResponse = serde_json::from_value(json!({
+            "status": "incomplete",
+            "incomplete_details": {"reason": "max_output_tokens"},
+            "output": [{
+                "type": "message",
+                "content": [{"type": "output_text", "text": "Partial summary"}],
+            }],
+        }))
+        .unwrap();
+        assert!(incomplete
+            .completion("Partial summary")
+            .unwrap_err()
+            .contains("max_output_tokens"));
+
+        let no_text: ResponsesResponse = serde_json::from_value(json!({
+            "status": "completed",
+            "output": [
+                {"type": "reasoning", "summary": [{"text": "private reasoning"}]},
+                {"type": "message", "content": [{"type": "refusal", "refusal": "No"}]},
+            ],
+        }))
+        .unwrap();
+        assert_eq!(
+            no_text.completion(""),
+            Err("OpenAI Responses API returned no summary text".to_string()),
+        );
+    }
+
+    #[tokio::test]
+    async fn responses_stream_uses_visible_deltas_when_completed_output_is_empty() {
+        let events = concat!(
+            ": keepalive\r\n\r\n",
+            "data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"private\"}\r\n\r\n",
+            "event: response.output_text.delta\r\n",
+            "data: {\r\ndata: \"delta\":\"会议\"}\r\n\r\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"摘要\"}\r\n\r\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\r\n\r\n",
+        );
+        let reader = tokio::io::BufReader::with_capacity(1, events.as_bytes());
+        assert_eq!(
+            read_openai_responses_stream(reader).await.unwrap(),
+            LlmCompletion {
+                content: "会议摘要".to_string(),
+                reasoning_stripped: true,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn responses_stream_errors_do_not_return_partial_text() {
+        let cases = [
+            (
+                "data: {\"type\":\"error\",\"message\":\"rate limit reached\"}\n\n",
+                "OpenAI Responses API stream error: rate limit reached",
+            ),
+            (
+                "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"upstream failed\"}}}\n\n",
+                "OpenAI Responses API returned status failed: upstream failed",
+            ),
+            (
+                "data: {\"type\":\"response.incomplete\",\"response\":{\"incomplete_details\":{\"reason\":\"max_output_tokens\"}}}\n\n",
+                "OpenAI Responses API returned status incomplete: max_output_tokens",
+            ),
+            ("", "OpenAI Responses API stream ended before response.completed"),
+            ("data: [DONE]\n\n", "OpenAI Responses API stream ended before response.completed"),
+        ];
+        for (terminal_event, expected) in cases {
+            let events = format!(
+                "data: {{\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}}\n\n{terminal_event}"
+            );
+            assert_eq!(
+                read_openai_responses_stream(events.as_bytes()).await,
+                Err(expected.to_string())
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn custom_openai_connection_test_reads_the_responses_stream() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/gateway/v1", listener.local_addr().unwrap());
+        let (client_finished, wait_for_client) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let request = read_http_request(&mut stream).await;
+            let headers = std::str::from_utf8(&request).unwrap().to_ascii_lowercase();
+            assert!(headers.starts_with("post /gateway/v1/responses http/1.1\r\n"));
+            assert!(headers.contains("\r\naccept: text/event-stream\r\n"));
+            assert!(headers.contains("\r\nauthorization: bearer test-key\r\n"));
+            let body = request_json(&request);
+            assert_eq!(body["stream"], true);
+            assert_eq!(body["model"], "configured-model");
+            write_responses_stream(
+                &mut stream,
+                concat!(
+                    "data: {\"type\":\"response.output_text.delta\",\"delta\":\"OK\"}\n\n",
+                    "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n",
+                ),
+            )
+            .await;
+            let _ = wait_for_client.await;
+        });
+
+        let result = timeout(
+            Duration::from_secs(5),
+            crate::api::api_test_custom_openai_connection(
+                endpoint,
+                Some("test-key".to_string()),
+                "configured-model".to_string(),
+                Some(OpenAIProtocol::Responses),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        client_finished.send(()).unwrap();
+        server.await.unwrap();
+        assert_eq!(result["status"], "success");
+        assert_eq!(result["http_status"], 200);
+    }
+
+    #[tokio::test]
+    async fn custom_openai_sends_the_configured_protocol_and_parses_visible_text() {
+        for (endpoint_path, uses_responses, api_key, streams_response) in [
+            ("/gateway/v1/responses?api-version=1", true, "", true),
+            ("/gateway/v1/responses?api-version=1", true, "", false),
+            ("/gateway/v1/", false, "test-key", false),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = format!("http://{}{endpoint_path}", listener.local_addr().unwrap());
+            let (client_finished, wait_for_client) = oneshot::channel();
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let request = read_http_request(&mut stream).await;
+                let headers = std::str::from_utf8(&request).unwrap();
+                let lowercase_headers = headers.to_ascii_lowercase();
+                let body = request_json(&request);
+                assert_eq!(body["model"], "configured-model");
+                assert_eq!(body["temperature"], 0.5);
+                assert_eq!(body["top_p"], 0.75);
+                let response = if uses_responses {
+                    assert!(headers
+                        .starts_with("POST /gateway/v1/responses?api-version=1 HTTP/1.1\r\n"));
+                    assert!(!lowercase_headers.contains("\r\nauthorization:"));
+                    assert!(lowercase_headers.contains("\r\naccept: text/event-stream\r\n"));
+                    assert_eq!(body["instructions"], "system");
+                    assert_eq!(
+                        body["input"],
+                        json!([{"role": "user", "content": [{"type": "input_text", "text": "user"}]}])
+                    );
+                    assert_eq!(body["max_output_tokens"], 256);
+                    assert_eq!(body["store"], false);
+                    assert_eq!(body["stream"], true);
+                    assert!(body.get("messages").is_none());
+                    assert!(body.get("max_tokens").is_none());
+                    json!({
+                        "status": "completed",
+                        "output": [
+                            {"type": "reasoning", "summary": [{"text": "private reasoning"}]},
+                            {"type": "function_call", "name": "ignored"},
+                            {"type": "message", "role": "assistant", "content": [
+                                {"type": "output_text", "text": "## Notes"},
+                                {"type": "output_text", "text": "\n合成摘要"},
+                            ]},
+                        ],
+                    })
+                } else {
+                    assert!(headers.starts_with("POST /gateway/v1/chat/completions HTTP/1.1\r\n"));
+                    assert!(lowercase_headers
+                        .contains("\r\nauthorization: bearer test-key\r\n"));
+                    assert!(!lowercase_headers.contains("\r\naccept: text/event-stream\r\n"));
+                    assert_eq!(body["messages"][0]["content"], "system");
+                    assert_eq!(body["messages"][1]["content"], "user");
+                    assert_eq!(body["max_tokens"], 256);
+                    assert!(body.get("stream").is_none());
+                    json!({"choices": [{"message": {"content": "## Notes\n合成摘要"}}]})
+                };
+
+                if streams_response {
+                    let completed_event = json!({"type": "response.completed", "response": response});
+                    let events = format!(
+                        "data: {{\"type\":\"response.output_text.delta\",\"delta\":\"## Notes\\n合成摘要\"}}\n\n\
+                         event: response.completed\ndata: {completed_event}\n\n"
+                    );
+                    write_responses_stream(&mut stream, &events).await;
+                    let _ = wait_for_client.await;
+                    return;
+                }
+
+                let response_body = response.to_string();
+                let headers = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    response_body.len()
+                );
+                stream.write_all(headers.as_bytes()).await.unwrap();
+                stream.write_all(response_body.as_bytes()).await.unwrap();
+            });
+
+            let completion = timeout(
+                Duration::from_secs(5),
+                generate_summary(
+                    &Client::builder().no_proxy().build().unwrap(),
+                    &LLMProvider::CustomOpenAI,
+                    "configured-model",
+                    api_key,
+                    "system",
+                    "user",
+                    None,
+                    Some(&endpoint),
+                    Some(256),
+                    Some(0.5),
+                    Some(0.75),
+                    None,
+                    None,
+                ),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            if streams_response {
+                client_finished.send(()).unwrap();
+            }
+            server.await.unwrap();
+            assert_eq!(completion.content, "## Notes\n合成摘要");
+            assert_eq!(completion.reasoning_stripped, uses_responses);
         }
     }
 

@@ -12,7 +12,7 @@ use super::devices::AudioDevice;
 use super::recording_state::{RecordingState, AudioChunk};
 use super::pipeline::AudioPipelineManager;
 use super::stream::AudioStreamManager;
-use super::recording_saver::RecordingSaver;
+use super::recording_saver::{RecordingSaver, RecordingTranscripts};
 use super::device_monitor::{AudioDeviceMonitor, DeviceEvent};
 
 /// Stream manager type enumeration
@@ -540,6 +540,10 @@ impl RecordingManager {
     /// Set the meeting name for this recording session
     pub fn set_meeting_name(&mut self, name: Option<String>) {
         self.recording_saver.set_meeting_name(name);
+    }
+
+    pub(super) fn transcripts(&self) -> RecordingTranscripts {
+        self.recording_saver.transcripts()
     }
 
     /// Add a structured transcript segment to be saved later

@@ -1,234 +1,164 @@
-import { useState, useEffect } from 'react';
+import { useEffect, useId, useState, type FormEvent } from 'react';
 import { invoke } from '@tauri-apps/api/core';
+import { toast } from 'sonner';
+import { getProviderCommands } from '@/lib/transcription-model-readiness';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from './ui/select';
 import { Input } from './ui/input';
 import { Button } from './ui/button';
 import { Label } from './ui/label';
-import { Eye, EyeOff, Lock, Unlock } from 'lucide-react';
 import { ModelManager } from './WhisperModelManager';
 import { ParakeetModelManager } from './ParakeetModelManager';
 
-
 export interface TranscriptModelProps {
-    provider: 'localWhisper' | 'parakeet' | 'deepgram' | 'elevenLabs' | 'groq' | 'openai';
-    model: string;
-    apiKey?: string | null;
+  provider: string;
+  model: string;
+  apiKey?: string | null;
 }
 
 export interface TranscriptSettingsProps {
-    transcriptModelConfig: TranscriptModelProps;
-    setTranscriptModelConfig: (config: TranscriptModelProps) => void;
-    onModelSelect?: () => void;
+  transcriptModelConfig: TranscriptModelProps;
+  setTranscriptModelConfig: (config: TranscriptModelProps) => void;
+  onModelSelect?: () => void;
 }
 
-export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelConfig, onModelSelect }: TranscriptSettingsProps) {
-    const [apiKey, setApiKey] = useState<string | null>(transcriptModelConfig.apiKey || null);
-    const [showApiKey, setShowApiKey] = useState<boolean>(false);
-    const [isApiKeyLocked, setIsApiKeyLocked] = useState<boolean>(true);
-    const [isLockButtonVibrating, setIsLockButtonVibrating] = useState<boolean>(false);
-    const [uiProvider, setUiProvider] = useState<TranscriptModelProps['provider']>(transcriptModelConfig.provider);
+const CLOUD_OPTION = 'cloud';
+const GROQ_DEFAULT = { provider: 'groq', model: 'whisper-large-v3', apiKey: '' };
 
-    // Sync uiProvider when backend config changes (e.g., after model selection or initial load)
-    useEffect(() => {
-        setUiProvider(transcriptModelConfig.provider);
-    }, [transcriptModelConfig.provider]);
+export function TranscriptSettings({
+  transcriptModelConfig,
+  setTranscriptModelConfig,
+  onModelSelect,
+}: TranscriptSettingsProps) {
+  const { provider, model } = transcriptModelConfig;
+  const configuredChoice = getProviderCommands(provider) ? provider : CLOUD_OPTION;
+  const [choice, setChoice] = useState(configuredChoice);
+  const [cloud, setCloud] = useState(
+    configuredChoice === CLOUD_OPTION ? { provider, model, apiKey: '' } : GROQ_DEFAULT,
+  );
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
+  const formId = useId();
 
-    useEffect(() => {
-        if (transcriptModelConfig.provider === 'localWhisper' || transcriptModelConfig.provider === 'parakeet') {
-            setApiKey(null);
-        }
-    }, [transcriptModelConfig.provider]);
+  useEffect(() => {
+    setChoice(configuredChoice);
+    if (configuredChoice === CLOUD_OPTION) {
+      setCloud({ provider, model, apiKey: '' });
+    }
+  }, [configuredChoice, provider, model]);
 
-    const fetchApiKey = async (provider: string) => {
-        try {
+  const selectLocalModel = (localProvider: string, localModel: string) => {
+    setTranscriptModelConfig({ provider: localProvider, model: localModel });
+    onModelSelect?.();
+  };
 
-            const data = await invoke('api_get_transcript_api_key', { provider }) as string;
+  const saveCloudConfig = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const provider = cloud.provider.trim();
+    const model = cloud.model.trim();
+    if (saving || !provider || !model) return;
 
-            setApiKey(data || '');
-        } catch (err) {
-            console.error('Error fetching API key:', err);
-            setApiKey(null);
-        }
-    };
-    const modelOptions = {
-        localWhisper: [], // Model selection handled by ModelManager component
-        parakeet: [], // Model selection handled by ParakeetModelManager component
-        deepgram: ['nova-2-phonecall'],
-        elevenLabs: ['eleven_multilingual_v2'],
-        groq: ['llama-3.3-70b-versatile'],
-        openai: ['gpt-4o'],
-    };
-    const requiresApiKey = transcriptModelConfig.provider === 'deepgram' || transcriptModelConfig.provider === 'elevenLabs' || transcriptModelConfig.provider === 'openai' || transcriptModelConfig.provider === 'groq';
+    setError('');
+    setSaving(true);
+    try {
+      await invoke('api_save_transcript_config', {
+        provider,
+        model,
+        apiKey: cloud.apiKey.trim() || null,
+      });
+      setCloud({ provider, model, apiKey: '' });
+      setTranscriptModelConfig({ provider, model });
+      toast.success('已保存转录设置');
+      onModelSelect?.();
+    } catch (error) {
+      setError(typeof error === 'string' ? error : '无法保存转录设置。');
+    } finally {
+      setSaving(false);
+    }
+  };
 
-    const handleInputClick = () => {
-        if (isApiKeyLocked) {
-            setIsLockButtonVibrating(true);
-            setTimeout(() => setIsLockButtonVibrating(false), 500);
-        }
-    };
+  return (
+    <div className="space-y-4 pb-6">
+      <div className="space-y-2">
+        <Label htmlFor={`${formId}-provider-choice`}>转录模型</Label>
+        <Select
+          value={choice}
+          disabled={saving}
+          onValueChange={(value) => {
+            setChoice(value);
+            setError('');
+          }}
+        >
+          <SelectTrigger id={`${formId}-provider-choice`}>
+            <SelectValue placeholder="选择服务提供商" />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value="parakeet">Parakeet</SelectItem>
+            <SelectItem value="localWhisper">本地 Whisper</SelectItem>
+            <SelectItem value={CLOUD_OPTION}>云端转录（Groq）</SelectItem>
+          </SelectContent>
+        </Select>
+      </div>
 
-    const handleWhisperModelSelect = (modelName: string) => {
-        // Always update config when model is selected, regardless of current provider
-        // This ensures the model is set when user switches back
-        setTranscriptModelConfig({
-            ...transcriptModelConfig,
-            provider: 'localWhisper', // Ensure provider is set correctly
-            model: modelName
-        });
-        // Close modal after selection
-        if (onModelSelect) {
-            onModelSelect();
-        }
-    };
+      {choice === 'localWhisper' && (
+        <ModelManager
+          selectedModel={provider === choice ? model : undefined}
+          onModelSelect={(name) => selectLocalModel(choice, name)}
+          autoSave
+        />
+      )}
 
-    const handleParakeetModelSelect = (modelName: string) => {
-        // Always update config when model is selected, regardless of current provider
-        // This ensures the model is set when user switches back
-        setTranscriptModelConfig({
-            ...transcriptModelConfig,
-            provider: 'parakeet', // Ensure provider is set correctly
-            model: modelName
-        });
-        // Close modal after selection
-        if (onModelSelect) {
-            onModelSelect();
-        }
-    };
+      {choice === 'parakeet' && (
+        <ParakeetModelManager
+          selectedModel={provider === choice ? model : undefined}
+          onModelSelect={(name) => selectLocalModel(choice, name)}
+          autoSave
+        />
+      )}
 
-    return (
-        <div>
-            <div>
-                {/* <div className="flex justify-between items-center mb-4">
-                    <h3 className="text-lg font-semibold text-gray-900">Transcript Settings</h3>
-                </div> */}
-                <div className="space-y-4 pb-6">
-                    <div>
-                        <Label className="block text-sm font-medium text-gray-700 mb-1">
-                            Transcript Model
-                        </Label>
-                        <div className="flex space-x-2 mx-1">
-                            <Select
-                                value={uiProvider}
-                                onValueChange={(value) => {
-                                    const provider = value as TranscriptModelProps['provider'];
-                                    setUiProvider(provider);
-                                    if (provider !== 'localWhisper' && provider !== 'parakeet') {
-                                        fetchApiKey(provider);
-                                    }
-                                }}
-                            >
-                                <SelectTrigger className='focus:ring-1 focus:ring-blue-500 focus:border-blue-500'>
-                                    <SelectValue placeholder="Select provider" />
-                                </SelectTrigger>
-                                <SelectContent>
-                                    <SelectItem value="parakeet">⚡ Parakeet (Recommended - Real-time / Accurate)</SelectItem>
-                                    <SelectItem value="localWhisper">🏠 Local Whisper (High Accuracy)</SelectItem>
-                                    {/* <SelectItem value="deepgram">☁️ Deepgram (Backup)</SelectItem>
-                                    <SelectItem value="elevenLabs">☁️ ElevenLabs</SelectItem>
-                                    <SelectItem value="groq">☁️ Groq</SelectItem>
-                                    <SelectItem value="openai">☁️ OpenAI</SelectItem> */}
-                                </SelectContent>
-                            </Select>
-
-                            {uiProvider !== 'localWhisper' && uiProvider !== 'parakeet' && (
-                                <Select
-                                    value={transcriptModelConfig.model}
-                                    onValueChange={(value) => {
-                                        const model = value as TranscriptModelProps['model'];
-                                        setTranscriptModelConfig({ ...transcriptModelConfig, provider: uiProvider, model });
-                                    }}
-                                >
-                                    <SelectTrigger className='focus:ring-1 focus:ring-blue-500 focus:border-blue-500'>
-                                        <SelectValue placeholder="Select model" />
-                                    </SelectTrigger>
-                                    <SelectContent>
-                                        {modelOptions[uiProvider].map((model) => (
-                                            <SelectItem key={model} value={model}>{model}</SelectItem>
-                                        ))}
-                                    </SelectContent>
-                                </Select>
-                            )}
-
-                        </div>
-                    </div>
-
-                    {uiProvider === 'localWhisper' && (
-                        <div className="mt-6">
-                            <ModelManager
-                                selectedModel={transcriptModelConfig.provider === 'localWhisper' ? transcriptModelConfig.model : undefined}
-                                onModelSelect={handleWhisperModelSelect}
-                                autoSave={true}
-                            />
-                        </div>
-                    )}
-
-                    {uiProvider === 'parakeet' && (
-                        <div className="mt-6">
-                            <ParakeetModelManager
-                                selectedModel={transcriptModelConfig.provider === 'parakeet' ? transcriptModelConfig.model : undefined}
-                                onModelSelect={handleParakeetModelSelect}
-                                autoSave={true}
-                            />
-                        </div>
-                    )}
-
-
-                    {requiresApiKey && (
-                        <div>
-                            <Label className="block text-sm font-medium text-gray-700 mb-1">
-                                API Key
-                            </Label>
-                            <div className="relative mx-1">
-                                <Input
-                                    type={showApiKey ? "text" : "password"}
-                                    className={`pr-24 focus:ring-1 focus:ring-blue-500 focus:border-blue-500 ${isApiKeyLocked ? 'bg-gray-100 cursor-not-allowed' : ''
-                                        }`}
-                                    value={apiKey || ''}
-                                    onChange={(e) => setApiKey(e.target.value)}
-                                    disabled={isApiKeyLocked}
-                                    onClick={handleInputClick}
-                                    placeholder="Enter your API key"
-                                />
-                                {isApiKeyLocked && (
-                                    <div
-                                        onClick={handleInputClick}
-                                        className="absolute inset-0 flex items-center justify-center bg-gray-100 bg-opacity-50 rounded-md cursor-not-allowed"
-                                    />
-                                )}
-                                <div className="absolute inset-y-0 right-0 pr-1 flex items-center">
-                                    <Button
-                                        type="button"
-                                        variant="ghost"
-                                        size="icon"
-                                        onClick={() => setIsApiKeyLocked(!isApiKeyLocked)}
-                                        className={`transition-colors duration-200 ${isLockButtonVibrating ? 'animate-vibrate text-red-500' : ''
-                                            }`}
-                                        title={isApiKeyLocked ? "Unlock to edit" : "Lock to prevent editing"}
-                                    >
-                                        {isApiKeyLocked ? <Lock className="h-4 w-4" /> : <Unlock className="h-4 w-4" />}
-                                    </Button>
-                                    <Button
-                                        type="button"
-                                        variant="ghost"
-                                        size="icon"
-                                        onClick={() => setShowApiKey(!showApiKey)}
-                                    >
-                                        {showApiKey ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
-                                    </Button>
-                                </div>
-                            </div>
-                        </div>
-                    )}
-                </div>
-            </div>
-        </div >
-    )
+      {choice === CLOUD_OPTION && (
+        <form className="space-y-4" onSubmit={saveCloudConfig}>
+          <p className="text-sm text-gray-600">
+            录音中检测到的语音（来自麦克风及正在录制的系统音频）会发送给已配置的云端服务进行转录。
+            多语言混合的会议可在语言设置中选择「自动检测」。
+          </p>
+          <div className="space-y-2">
+            <Label htmlFor={`${formId}-provider`}>服务商 ID</Label>
+            <Input
+              id={`${formId}-provider`}
+              value={cloud.provider}
+              disabled={saving}
+              onChange={(event) => setCloud({ ...cloud, provider: event.target.value, apiKey: '' })}
+              required
+            />
+          </div>
+          <div className="space-y-2">
+            <Label htmlFor={`${formId}-model`}>模型 ID</Label>
+            <Input
+              id={`${formId}-model`}
+              value={cloud.model}
+              disabled={saving}
+              onChange={(event) => setCloud({ ...cloud, model: event.target.value })}
+              required
+            />
+          </div>
+          <div className="space-y-2">
+            <Label htmlFor={`${formId}-api-key`}>API 密钥</Label>
+            <Input
+              id={`${formId}-api-key`}
+              type="password"
+              autoComplete="off"
+              placeholder="留空以保留已保存的密钥"
+              value={cloud.apiKey}
+              disabled={saving}
+              onChange={(event) => setCloud({ ...cloud, apiKey: event.target.value })}
+            />
+          </div>
+          {error && <p className="text-sm text-red-600" role="alert">{error}</p>}
+          <Button type="submit" disabled={saving || !cloud.provider.trim() || !cloud.model.trim()}>
+            {saving ? '正在保存…' : '保存转录设置'}
+          </Button>
+        </form>
+      )}
+    </div>
+  );
 }
-
-
-
-
-
-
-
-

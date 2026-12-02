@@ -1,6 +1,6 @@
 {
-      "name": "Retrospective (Agile)",
-      "description": "Sprint retrospective template for continuous improvement.",
+      "name": "敏捷回顾会",
+      "description": "用于持续改进的冲刺回顾模板。",
       "sections": [
         {
           "title": "Sprint",
